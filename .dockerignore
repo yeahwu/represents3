@@ -1,0 +1,10 @@
+.git
+.github
+.env
+cert-cache/
+dist/
+bin/
+represents3
+*.test
+*.out
+.DS_Store

@@ -2,6 +2,7 @@ package logger
 
 import (
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"strings"
@@ -11,12 +12,18 @@ type Config struct {
 	Level     string
 	Format    string
 	AddSource bool
+	Output    io.Writer
 }
 
 func New(cfg Config) (*slog.Logger, error) {
 	level, err := parseLevel(cfg.Level)
 	if err != nil {
 		return nil, err
+	}
+
+	out := cfg.Output
+	if out == nil {
+		out = os.Stdout
 	}
 
 	opts := &slog.HandlerOptions{
@@ -26,9 +33,9 @@ func New(cfg Config) (*slog.Logger, error) {
 
 	switch normalize(cfg.Format) {
 	case "", "text":
-		return slog.New(slog.NewTextHandler(os.Stdout, opts)), nil
+		return slog.New(slog.NewTextHandler(out, opts)), nil
 	case "json":
-		return slog.New(slog.NewJSONHandler(os.Stdout, opts)), nil
+		return slog.New(slog.NewJSONHandler(out, opts)), nil
 	default:
 		return nil, fmt.Errorf("invalid LOG_FORMAT %q: supported values are text|json", cfg.Format)
 	}

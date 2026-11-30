@@ -1,6 +1,9 @@
 services:
   proxy:
-    build: .
+    build:
+      context: .
+      args:
+        VERSION: ${VERSION:-dev}
     container_name: represents3
     restart: unless-stopped
     env_file:
@@ -13,4 +16,7 @@ services:
       - "80:8080"
       - "443:8443"
     volumes:
-      - ./cert-cache:/app/cert-cache
+      - cert_cache:/app/cert-cache
+
+volumes:
+  cert_cache:

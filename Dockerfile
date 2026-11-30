@@ -1,23 +1,36 @@
-FROM golang:1.22-alpine AS builder
+FROM --platform=$BUILDPLATFORM golang:1.23-alpine AS builder
+
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG TARGETVARIANT=""
+ARG VERSION=dev
+ARG COMMIT=none
+ARG BUILD_TIME=unknown
 
 WORKDIR /src
 
-COPY go.mod ./
+COPY go.mod go.sum ./
 RUN go mod download
 
 COPY main.go ./
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/represents3 .
+COPY internal ./internal
+
+RUN GOARM_VAL="$(printf '%s' "$TARGETVARIANT" | sed 's/^v//')" && \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" GOARM="${GOARM_VAL}" \
+    go build -trimpath \
+    -ldflags="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.buildTime=${BUILD_TIME}" \
+    -o /out/represents3 .
 
 FROM alpine:3.20
 
 RUN apk add --no-cache ca-certificates tzdata \
-    && addgroup -S app \
-    && adduser -S -G app app
+    && addgroup -S -g 10001 app \
+    && adduser -S -u 10001 -G app app
 
 WORKDIR /app
 
 COPY --from=builder /out/represents3 /app/represents3
-RUN mkdir -p /app/cert-cache && chown -R app:app /app
+RUN mkdir -p /app/cert-cache && chown -R app:app /app && chmod 0700 /app/cert-cache
 
 USER app
 

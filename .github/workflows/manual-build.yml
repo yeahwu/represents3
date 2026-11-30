@@ -1,6 +1,9 @@
-name: Manual Multi-Arch Build
+name: Multi-Arch Build & Release
 
 on:
+  push:
+    tags:
+      - "v*"
   workflow_dispatch:
     inputs:
       build_mode:
@@ -12,17 +15,17 @@ on:
         required: true
         default: all
       go_version:
-        description: Go version (for example 1.22.x)
+        description: Go version (for example 1.23.x)
         required: true
-        default: "1.22.x"
+        default: "1.23.x"
       app_version:
-        description: Application version used in artifact/binary names (for example v1.0.0)
-        required: true
-        default: "v1.0.0"
+        description: Application version (leave empty to derive from tag/git)
+        required: false
+        default: ""
       release_tag:
-        description: GitHub Release tag to upload assets to (for example v1.0.0)
-        required: true
-        default: "v1.0.0"
+        description: GitHub Release tag to upload assets to (leave empty to skip or use pushed tag)
+        required: false
+        default: ""
       target_os:
         description: Target OS for single mode (ignored in all mode)
         type: choice
@@ -39,7 +42,7 @@ on:
           - amd64
           - arm64
           - arm
-          - 386
+          - "386"
         required: true
         default: amd64
       target_arm:
@@ -53,63 +56,99 @@ on:
         default: "7"
 
 jobs:
-  ensure-release:
+  prepare:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    outputs:
+      go_version: ${{ steps.meta.outputs.go_version }}
+      app_version: ${{ steps.meta.outputs.app_version }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      commit: ${{ steps.meta.outputs.commit }}
+      build_time: ${{ steps.meta.outputs.build_time }}
+      matrix: ${{ steps.meta.outputs.matrix }}
     steps:
-      - name: Ensure release exists
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve build metadata and matrix
+        id: meta
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
+          INPUT_MODE: ${{ inputs.build_mode }}
+          INPUT_GO_VERSION: ${{ inputs.go_version }}
+          INPUT_APP_VERSION: ${{ inputs.app_version }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          INPUT_OS: ${{ inputs.target_os }}
+          INPUT_ARCH: ${{ inputs.target_arch }}
+          INPUT_ARM: ${{ inputs.target_arm }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
         run: |
-          if gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
-            echo "Release ${RELEASE_TAG} already exists"
+          GO_VER="${INPUT_GO_VERSION:-1.23.x}"
+          COMMIT="${SHA::7}"
+          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+          if [ -n "$INPUT_APP_VERSION" ]; then
+            APP_VER="$INPUT_APP_VERSION"
+          elif [ "$REF_TYPE" = "tag" ]; then
+            APP_VER="$REF_NAME"
           else
-            gh release create "$RELEASE_TAG" \
-              --repo "$GH_REPO" \
-              --title "$RELEASE_TAG" \
-              --notes "Automated artifacts from workflow run #${{ github.run_number }}"
+            APP_VER="$(git describe --tags --always --dirty 2>/dev/null || echo "${COMMIT}")"
           fi
 
-  build-all:
-    if: ${{ inputs.build_mode == 'all' }}
-    needs: ensure-release
+          REL_TAG="$INPUT_RELEASE_TAG"
+          if [ -z "$REL_TAG" ] && [ "$REF_TYPE" = "tag" ]; then
+            REL_TAG="$REF_NAME"
+          fi
+
+          if [ "$INPUT_MODE" = "single" ]; then
+            GOARM_VAL=""
+            if [ "$INPUT_ARCH" = "arm" ]; then
+              GOARM_VAL="${INPUT_ARM:-7}"
+            fi
+            MATRIX=$(jq -cn --arg os "$INPUT_OS" --arg arch "$INPUT_ARCH" --arg arm "$GOARM_VAL" \
+              '[{"goos":$os,"goarch":$arch,"goarm":$arm}]')
+          else
+            MATRIX='[{"goos":"linux","goarch":"amd64","goarm":""},{"goos":"linux","goarch":"arm64","goarm":""},{"goos":"linux","goarch":"arm","goarm":"7"},{"goos":"linux","goarch":"arm","goarm":"6"},{"goos":"linux","goarch":"386","goarm":""},{"goos":"darwin","goarch":"amd64","goarm":""},{"goos":"darwin","goarch":"arm64","goarm":""},{"goos":"windows","goarch":"amd64","goarm":""},{"goos":"windows","goarch":"arm64","goarm":""}]'
+          fi
+
+          {
+            echo "go_version=${GO_VER}"
+            echo "app_version=${APP_VER}"
+            echo "release_tag=${REL_TAG}"
+            echo "commit=${COMMIT}"
+            echo "build_time=${BUILD_TIME}"
+            echo "matrix=${MATRIX}"
+          } >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: prepare
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ needs.prepare.outputs.go_version }}
+          cache: true
+
+      - name: Vet and Test
+        run: |
+          go vet ./...
+          go test -race -v ./...
+
+  build:
+    needs:
+      - prepare
+      - test
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - goos: linux
-            goarch: amd64
-            goarm: ""
-          - goos: linux
-            goarch: arm64
-            goarm: ""
-          - goos: linux
-            goarch: arm
-            goarm: "7"
-          - goos: linux
-            goarch: arm
-            goarm: "6"
-          - goos: linux
-            goarch: 386
-            goarm: ""
-          - goos: darwin
-            goarch: amd64
-            goarm: ""
-          - goos: darwin
-            goarch: arm64
-            goarm: ""
-          - goos: windows
-            goarch: amd64
-            goarm: ""
-          - goos: windows
-            goarch: arm64
-            goarm: ""
+        include: ${{ fromJson(needs.prepare.outputs.matrix) }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -117,23 +156,19 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: ${{ inputs.go_version }}
+          go-version: ${{ needs.prepare.outputs.go_version }}
           cache: true
 
-      - name: Prepare dependencies
-        run: |
-          go mod tidy
-          go mod download
-
-      - name: Build binary (${{ matrix.goos }}/${{ matrix.goarch }}${{ matrix.goarm != '' && format('/v{0}', matrix.goarm) || '' }})
+      - name: Build binary
         id: build
         env:
           CGO_ENABLED: "0"
-          GOFLAGS: "-mod=mod"
-          APP_VERSION: ${{ inputs.app_version }}
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
           GOARM: ${{ matrix.goarm }}
+          APP_VERSION: ${{ needs.prepare.outputs.app_version }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+          BUILD_TIME: ${{ needs.prepare.outputs.build_time }}
         run: |
           mkdir -p dist
           EXT=""
@@ -147,83 +182,51 @@ jobs:
           fi
 
           OUT="dist/represents3-${APP_VERSION}-${GOOS}-${ARCH_SUFFIX}${EXT}"
-          go build -trimpath -ldflags="-s -w" -o "$OUT" .
+          LDFLAGS="-s -w -X 'main.version=${APP_VERSION}' -X 'main.commit=${COMMIT}' -X 'main.buildTime=${BUILD_TIME}'"
+          go build -trimpath -ldflags="${LDFLAGS}" -o "$OUT" .
           ls -lh "$OUT"
-          echo "out_file=$OUT" >> "$GITHUB_OUTPUT"
+          echo "artifact_suffix=${GOOS}-${ARCH_SUFFIX}" >> "$GITHUB_OUTPUT"
 
-      - name: Upload artifact (${{ matrix.goos }}/${{ matrix.goarch }})
+      - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: represents3-${{ inputs.app_version }}-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.goarm != '' && format('v{0}', matrix.goarm) || '' }}
+          name: represents3-${{ needs.prepare.outputs.app_version }}-${{ steps.build.outputs.artifact_suffix }}
           path: dist/represents3-*
           if-no-files-found: error
 
-      - name: Upload asset to GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
-        run: gh release upload "$RELEASE_TAG" "${{ steps.build.outputs.out_file }}" --repo "$GH_REPO" --clobber
-
-  build-single:
-    if: ${{ inputs.build_mode == 'single' }}
-    needs: ensure-release
+  release:
+    if: ${{ needs.prepare.outputs.release_tag != '' }}
+    needs:
+      - prepare
+      - build
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Go
-        uses: actions/setup-go@v5
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
         with:
-          go-version: ${{ inputs.go_version }}
-          cache: true
+          path: release-assets
+          merge-multiple: true
 
-      - name: Prepare dependencies
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
         run: |
-          go mod tidy
-          go mod download
+          sha256sum represents3-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
-      - name: Build single target
-        id: build
-        env:
-          CGO_ENABLED: "0"
-          GOFLAGS: "-mod=mod"
-          APP_VERSION: ${{ inputs.app_version }}
-          GOOS: ${{ inputs.target_os }}
-          GOARCH: ${{ inputs.target_arch }}
-          GOARM_INPUT: ${{ inputs.target_arm }}
-        run: |
-          mkdir -p dist
-
-          EXT=""
-          if [ "$GOOS" = "windows" ]; then
-            EXT=".exe"
-          fi
-
-          ARCH_SUFFIX="$GOARCH"
-          if [ "$GOARCH" = "arm" ]; then
-            export GOARM="${GOARM_INPUT:-7}"
-            ARCH_SUFFIX="armv${GOARM}"
-          fi
-
-          OUT="dist/represents3-${APP_VERSION}-${GOOS}-${ARCH_SUFFIX}${EXT}"
-          go build -trimpath -ldflags="-s -w" -o "$OUT" .
-          ls -lh "$OUT"
-          echo "out_file=$OUT" >> "$GITHUB_OUTPUT"
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: represents3-${{ inputs.app_version }}-${{ inputs.target_os }}-${{ inputs.target_arch }}${{ inputs.target_arch == 'arm' && format('v{0}', inputs.target_arm) || '' }}
-          path: dist/represents3-*
-          if-no-files-found: error
-
-      - name: Upload asset to GitHub Release
+      - name: Ensure GitHub Release and upload assets
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
-        run: gh release upload "$RELEASE_TAG" "${{ steps.build.outputs.out_file }}" --repo "$GH_REPO" --clobber
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          RUN_NUMBER: ${{ github.run_number }}
+        working-directory: release-assets
+        run: |
+          if ! gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" \
+              --repo "$GH_REPO" \
+              --title "$RELEASE_TAG" \
+              --notes "Automated multi-arch release from workflow run #${RUN_NUMBER}"
+          fi
+          gh release upload "$RELEASE_TAG" represents3-* SHA256SUMS.txt --repo "$GH_REPO" --clobber

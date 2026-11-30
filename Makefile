@@ -2,7 +2,12 @@ BINARY ?= represents3
 DOCKER_IMAGE ?= represents3:latest
 GO ?= go
 
-.PHONY: tidy fmt build run clean docker-build docker-up docker-down service-install service-enable service-start service-status
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
+BUILD_TIME ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+LDFLAGS := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.buildTime=$(BUILD_TIME)
+
+.PHONY: tidy fmt vet test build run clean docker-build docker-up docker-down service-install service-enable service-start service-status
 
 tidy:
 	$(GO) mod tidy
@@ -10,8 +15,14 @@ tidy:
 fmt:
 	$(GO) fmt ./...
 
-build: tidy
-	$(GO) build -o $(BINARY) .
+vet:
+	$(GO) vet ./...
+
+test: vet
+	$(GO) test -race -v ./...
+
+build:
+	$(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BINARY) .
 
 run:
 	$(GO) run .
@@ -20,18 +31,25 @@ clean:
 	rm -f $(BINARY)
 
 docker-build:
-	docker build -t $(DOCKER_IMAGE) .
+	docker build --build-arg VERSION=$(VERSION) --build-arg COMMIT=$(COMMIT) --build-arg BUILD_TIME=$(BUILD_TIME) -t $(DOCKER_IMAGE) .
 
 docker-up:
-	docker compose up -d --build
+	VERSION=$(VERSION) docker compose up -d --build
 
 docker-down:
 	docker compose down
 
 service-install:
+	id -u represents3 >/dev/null 2>&1 || sudo useradd --system --no-create-home --shell /usr/sbin/nologin represents3
 	sudo install -m 0755 $(BINARY) /usr/local/bin/$(BINARY)
-	sudo install -d -m 0755 /etc/represents3
-	sudo install -m 0644 .env.example /etc/represents3/env
+	sudo install -d -m 0750 -o root -g represents3 /etc/represents3
+	sudo install -d -m 0700 -o represents3 -g represents3 /var/lib/represents3
+	@if [ ! -f /etc/represents3/env ]; then \
+		sudo install -m 0600 -o represents3 -g represents3 .env.example /etc/represents3/env; \
+		echo "Created /etc/represents3/env from .env.example (please edit before starting)"; \
+	else \
+		echo "Keeping existing /etc/represents3/env"; \
+	fi
 	sudo install -m 0644 systemd/represents3.service /etc/systemd/system/represents3.service
 	sudo systemctl daemon-reload
 
