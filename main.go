@@ -39,6 +39,7 @@ const (
 	letsEncryptStagingDirectory = "https://acme-staging-v02.api.letsencrypt.org/directory"
 	copyBufSize                 = 32 * 1024
 	halfCloseDrainTimeout       = 10 * time.Second
+	tunnelForceCloseGrace       = 3 * time.Second
 
 	authFailWindow   = 1 * time.Minute
 	authBlockPenalty = 3 * time.Minute
@@ -118,6 +119,10 @@ type proxyServer struct {
 	tunnelWG    sync.WaitGroup
 	activeMu    sync.Mutex
 	activeConns map[io.Closer]struct{}
+	closing     bool
+	forceClosed bool
+	forceCtx    context.Context
+	forceCancel context.CancelFunc
 }
 
 type authLimiter struct {
@@ -349,16 +354,15 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	if err := httpsSrv.Shutdown(shutdownCtx); err != nil {
-		slog.Warn("HTTPS server shutdown timeout, closing active tunnels", "error", err)
-		ps.closeActiveTunnels()
-	}
-	ps.waitTunnels(shutdownCtx)
+	ps.shutdown(shutdownCtx, httpsSrv)
 
 	if httpSrv != nil {
-		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+		httpShutdownCtx, httpCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		if err := httpSrv.Shutdown(httpShutdownCtx); err != nil {
 			slog.Warn("HTTP server shutdown error", "error", err)
+			_ = httpSrv.Close()
 		}
+		httpCancel()
 	}
 	ps.transport.CloseIdleConnections()
 
@@ -380,6 +384,8 @@ func newProxyServer(cfg config, domains []string) *proxyServer {
 		selfHosts[strings.ToLower(d)] = struct{}{}
 	}
 
+	forceCtx, forceCancel := context.WithCancel(context.Background())
+
 	ps := &proxyServer{
 		dialer:      dialer,
 		selfHosts:   selfHosts,
@@ -387,6 +393,8 @@ func newProxyServer(cfg config, domains []string) *proxyServer {
 		idleTimeout: cfg.TunnelIdleTimeout,
 		tunnelSem:   make(chan struct{}, cfg.MaxConcurrentTunnels),
 		activeConns: make(map[io.Closer]struct{}),
+		forceCtx:    forceCtx,
+		forceCancel: forceCancel,
 		transport: &http.Transport{
 			Proxy:                 nil,
 			DialContext:           dialer.DialContext,
@@ -413,35 +421,13 @@ func newProxyServer(cfg config, domains []string) *proxyServer {
 }
 
 func (p *proxyServer) handle(w http.ResponseWriter, r *http.Request) {
-	// 防探测伪装：直接访问代理自身域名的普通 Web 请求（非 CONNECT 且非转发请求）直接返回普通 404，
-	// 不返回 407 Proxy-Authenticate，避免暴露正向代理指纹与刷爆认证日志。
 	if !p.isProxyRequest(r) {
 		http.NotFound(w, r)
 		return
 	}
 
-	clientIP := extractClientIP(r.RemoteAddr)
-	now := time.Now()
-	if p.authEnabled && p.authGuard.isBlocked(clientIP, now) {
-		http.Error(w, "too many failed authentication attempts", http.StatusTooManyRequests)
+	if p.authEnabled && !p.checkAuth(w, r) {
 		return
-	}
-
-	if !p.authorized(r) {
-		if p.authGuard.recordFailure(clientIP, now) {
-			slog.Warn("client IP temporarily blocked after repeated auth failures",
-				"client_ip", clientIP, "penalty", authBlockPenalty.String())
-		} else {
-			slog.Debug("proxy auth required",
-				"client", r.RemoteAddr, "proto", r.Proto, "method", r.Method, "host", r.Host)
-		}
-		w.Header().Set("Proxy-Authenticate", `Basic realm="proxy"`)
-		http.Error(w, "proxy authentication required", http.StatusProxyAuthRequired)
-		return
-	}
-
-	if p.authEnabled {
-		p.authGuard.reset(clientIP)
 	}
 
 	if r.Method == http.MethodConnect {
@@ -449,6 +435,42 @@ func (p *proxyServer) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.handleHTTP(w, r)
+}
+
+func (p *proxyServer) checkAuth(w http.ResponseWriter, r *http.Request) bool {
+	if strings.TrimSpace(r.Header.Get("Proxy-Authorization")) == "" {
+		slog.Debug("proxy auth required",
+			"client", r.RemoteAddr, "proto", r.Proto, "method", r.Method, "host", r.Host)
+		requireProxyAuth(w)
+		return false
+	}
+
+	clientIP := extractClientIP(r.RemoteAddr)
+	now := time.Now()
+	if p.authGuard.isBlocked(clientIP, now) {
+		http.Error(w, "too many failed authentication attempts", http.StatusTooManyRequests)
+		return false
+	}
+
+	if !p.authorized(r) {
+		if p.authGuard.recordFailure(clientIP, now) {
+			slog.Warn("client IP temporarily blocked after repeated auth failures",
+				"client_ip", clientIP, "penalty", authBlockPenalty.String())
+		} else {
+			slog.Debug("proxy auth failed",
+				"client", r.RemoteAddr, "proto", r.Proto, "method", r.Method, "host", r.Host)
+		}
+		requireProxyAuth(w)
+		return false
+	}
+
+	p.authGuard.reset(clientIP)
+	return true
+}
+
+func requireProxyAuth(w http.ResponseWriter) {
+	w.Header().Set("Proxy-Authenticate", `Basic realm="proxy"`)
+	http.Error(w, "proxy authentication required", http.StatusProxyAuthRequired)
 }
 
 func (p *proxyServer) isProxyRequest(r *http.Request) bool {
@@ -480,6 +502,12 @@ func (p *proxyServer) authorized(r *http.Request) bool {
 }
 
 func (p *proxyServer) handleConnect(w http.ResponseWriter, r *http.Request) {
+	if !p.beginTunnel() {
+		http.Error(w, "proxy is shutting down", http.StatusServiceUnavailable)
+		return
+	}
+	defer p.tunnelWG.Done()
+
 	select {
 	case p.tunnelSem <- struct{}{}:
 		defer func() { <-p.tunnelSem }()
@@ -496,15 +524,16 @@ func (p *proxyServer) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	dst, err := p.dialer.DialContext(r.Context(), "tcp", target)
+	dialCtx, dialCancel := context.WithCancel(r.Context())
+	stopForce := context.AfterFunc(p.forceCtx, dialCancel)
+	dst, err := p.dialer.DialContext(dialCtx, "tcp", target)
+	stopForce()
+	dialCancel()
 	if err != nil {
 		slog.Warn("CONNECT dial failed", "proto", r.Proto, "client", r.RemoteAddr, "target", target, "error", err)
 		http.Error(w, "upstream connection failed", http.StatusBadGateway)
 		return
 	}
-
-	p.tunnelWG.Add(1)
-	defer p.tunnelWG.Done()
 
 	p.trackConn(dst)
 	defer func() {
@@ -526,6 +555,17 @@ func (p *proxyServer) handleConnectH2(w http.ResponseWriter, r *http.Request, ds
 		http.Error(w, "streaming not supported", http.StatusInternalServerError)
 		return
 	}
+
+	streamCloser := &h2StreamCloser{
+		rc:   http.NewResponseController(w),
+		dst:  dst,
+		body: r.Body,
+	}
+	p.trackConn(streamCloser)
+	defer func() {
+		p.untrackConn(streamCloser)
+		streamCloser.retire()
+	}()
 
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
@@ -554,7 +594,7 @@ func (p *proxyServer) handleConnectH2(w http.ResponseWriter, r *http.Request, ds
 	upDone := make(chan struct{})
 	go func() {
 		defer close(upDone)
-		n, err := copyReaderToConn(dst, r.Body, &lastActivity)
+		n, err := copyReaderToConn(dst, r.Body, &lastActivity, p.idleTimeout)
 		txBytes = n
 		if err == nil {
 			closeWrite(dst)
@@ -563,7 +603,7 @@ func (p *proxyServer) handleConnectH2(w http.ResponseWriter, r *http.Request, ds
 		}
 	}()
 
-	rxBytes, _ := copyDstToH2(w, flusher, dst, &lastActivity, p.idleTimeout)
+	rxBytes, _ := copyDstToH2(w, flusher, dst, &lastActivity, p.idleTimeout, streamCloser.abortWrite)
 
 	_ = dst.Close()
 	closeBody()
@@ -616,19 +656,12 @@ func (p *proxyServer) handleConnectH1(w http.ResponseWriter, r *http.Request, ds
 	upDone := make(chan struct{})
 	go func() {
 		defer close(upDone)
+		var src io.Reader = clientConn
 		if buffered := rw.Reader.Buffered(); buffered > 0 {
-			n, err := io.CopyN(dst, rw.Reader, int64(buffered))
-			txBytes += n
-			if n > 0 {
-				touchActivity(&lastActivity)
-			}
-			if err != nil {
-				_ = dst.Close()
-				return
-			}
+			src = io.MultiReader(io.LimitReader(rw.Reader, int64(buffered)), clientConn)
 		}
-		n, err := copyReaderToConn(dst, clientConn, &lastActivity)
-		txBytes += n
+		n, err := copyReaderToConn(dst, src, &lastActivity, p.idleTimeout)
+		txBytes = n
 		if err == nil {
 			closeWrite(dst)
 		} else {
@@ -641,6 +674,7 @@ func (p *proxyServer) handleConnectH1(w http.ResponseWriter, r *http.Request, ds
 		closeWrite(clientConn)
 		_ = clientConn.SetReadDeadline(time.Now().Add(halfCloseDrainTimeout))
 	} else {
+		_ = dst.Close()
 		_ = clientConn.Close()
 	}
 
@@ -667,19 +701,13 @@ func (p *proxyServer) handleHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "bad proxy request", http.StatusBadRequest)
 			return
 		}
-		path := "/"
-		rawQuery := ""
-		if r.URL != nil {
-			if r.URL.Path != "" {
-				path = r.URL.Path
-			}
-			rawQuery = r.URL.RawQuery
+		if outReq.URL == nil {
+			outReq.URL = &url.URL{Path: "/"}
 		}
-		outReq.URL = &url.URL{
-			Scheme:   "http",
-			Host:     r.Host,
-			Path:     path,
-			RawQuery: rawQuery,
+		outReq.URL.Scheme = "http"
+		outReq.URL.Host = r.Host
+		if outReq.URL.Path == "" && outReq.URL.Opaque == "" {
+			outReq.URL.Path = "/"
 		}
 	} else if p.isSelfHost(outReq.URL.Host) {
 		http.Error(w, "proxy loop detected", http.StatusBadRequest)
@@ -779,7 +807,7 @@ func copyHTTPBody(w http.ResponseWriter, resp *http.Response) (int64, error) {
 	}
 }
 
-func copyReaderToConn(dst io.Writer, src io.Reader, lastActivity *atomic.Int64) (int64, error) {
+func copyReaderToConn(dst net.Conn, src io.Reader, lastActivity *atomic.Int64, idleTimeout time.Duration) (int64, error) {
 	bp := copyBufPool.Get().(*[]byte)
 	defer copyBufPool.Put(bp)
 	buf := *bp
@@ -789,6 +817,9 @@ func copyReaderToConn(dst io.Writer, src io.Reader, lastActivity *atomic.Int64) 
 		nr, rerr := src.Read(buf)
 		if nr > 0 {
 			touchActivity(lastActivity)
+			if idleTimeout > 0 {
+				_ = dst.SetWriteDeadline(time.Now().Add(idleTimeout))
+			}
 			nw, werr := dst.Write(buf[:nr])
 			total += int64(nw)
 			if werr != nil {
@@ -797,6 +828,7 @@ func copyReaderToConn(dst io.Writer, src io.Reader, lastActivity *atomic.Int64) 
 			if nw != nr {
 				return total, io.ErrShortWrite
 			}
+			touchActivity(lastActivity)
 		}
 		if rerr != nil {
 			if errors.Is(rerr, io.EOF) {
@@ -807,10 +839,17 @@ func copyReaderToConn(dst io.Writer, src io.Reader, lastActivity *atomic.Int64) 
 	}
 }
 
-func copyDstToH2(w http.ResponseWriter, flusher http.Flusher, dst net.Conn, lastActivity *atomic.Int64, idleTimeout time.Duration) (int64, error) {
+func copyDstToH2(w http.ResponseWriter, flusher http.Flusher, dst net.Conn, lastActivity *atomic.Int64, idleTimeout time.Duration, onWriteStall func()) (int64, error) {
 	bp := copyBufPool.Get().(*[]byte)
 	defer copyBufPool.Put(bp)
 	buf := *bp
+
+	var writeTimer *time.Timer
+	defer func() {
+		if writeTimer != nil {
+			writeTimer.Stop()
+		}
+	}()
 
 	var total int64
 	if idleTimeout > 0 {
@@ -820,6 +859,13 @@ func copyDstToH2(w http.ResponseWriter, flusher http.Flusher, dst net.Conn, last
 		nr, rerr := dst.Read(buf)
 		if nr > 0 {
 			touchActivity(lastActivity)
+			if idleTimeout > 0 && onWriteStall != nil {
+				if writeTimer == nil {
+					writeTimer = time.AfterFunc(idleTimeout, onWriteStall)
+				} else {
+					writeTimer.Reset(idleTimeout)
+				}
+			}
 			nw, werr := w.Write(buf[:nr])
 			total += int64(nw)
 			if werr != nil {
@@ -829,6 +875,10 @@ func copyDstToH2(w http.ResponseWriter, flusher http.Flusher, dst net.Conn, last
 				return total, io.ErrShortWrite
 			}
 			flusher.Flush()
+			if writeTimer != nil {
+				writeTimer.Stop()
+			}
+			touchActivity(lastActivity)
 		}
 		if rerr != nil {
 			if idleTimeout > 0 && isTimeoutErr(rerr) {
@@ -846,7 +896,7 @@ func copyDstToH2(w http.ResponseWriter, flusher http.Flusher, dst net.Conn, last
 	}
 }
 
-func copyDstToH1(dst io.Writer, src net.Conn, lastActivity *atomic.Int64, idleTimeout time.Duration) (int64, error) {
+func copyDstToH1(dst net.Conn, src net.Conn, lastActivity *atomic.Int64, idleTimeout time.Duration) (int64, error) {
 	bp := copyBufPool.Get().(*[]byte)
 	defer copyBufPool.Put(bp)
 	buf := *bp
@@ -859,6 +909,9 @@ func copyDstToH1(dst io.Writer, src net.Conn, lastActivity *atomic.Int64, idleTi
 		nr, rerr := src.Read(buf)
 		if nr > 0 {
 			touchActivity(lastActivity)
+			if idleTimeout > 0 {
+				_ = dst.SetWriteDeadline(time.Now().Add(idleTimeout))
+			}
 			nw, werr := dst.Write(buf[:nr])
 			total += int64(nw)
 			if werr != nil {
@@ -867,6 +920,7 @@ func copyDstToH1(dst io.Writer, src net.Conn, lastActivity *atomic.Int64, idleTi
 			if nw != nr {
 				return total, io.ErrShortWrite
 			}
+			touchActivity(lastActivity)
 		}
 		if rerr != nil {
 			if idleTimeout > 0 && isTimeoutErr(rerr) {
@@ -913,10 +967,60 @@ func extractClientIP(remoteAddr string) string {
 	return remoteAddr
 }
 
+type h2StreamCloser struct {
+	mu      sync.Mutex
+	rc      *http.ResponseController
+	dst     net.Conn
+	body    io.Closer
+	retired bool
+}
+
+func (c *h2StreamCloser) abortWrite() {
+	c.mu.Lock()
+	if !c.retired {
+		_ = c.rc.SetWriteDeadline(time.Unix(1, 0))
+	}
+	c.mu.Unlock()
+}
+
+func (c *h2StreamCloser) Close() error {
+	c.abortWrite()
+	_ = c.body.Close()
+	return c.dst.Close()
+}
+
+func (c *h2StreamCloser) retire() {
+	c.mu.Lock()
+	c.retired = true
+	c.mu.Unlock()
+}
+
+func (p *proxyServer) beginTunnel() bool {
+	p.activeMu.Lock()
+	defer p.activeMu.Unlock()
+	if p.closing {
+		return false
+	}
+	p.tunnelWG.Add(1)
+	return true
+}
+
+func (p *proxyServer) markClosing() {
+	p.activeMu.Lock()
+	p.closing = true
+	p.activeMu.Unlock()
+}
+
 func (p *proxyServer) trackConn(c io.Closer) {
 	p.activeMu.Lock()
-	p.activeConns[c] = struct{}{}
+	forceClose := p.forceClosed
+	if !forceClose {
+		p.activeConns[c] = struct{}{}
+	}
 	p.activeMu.Unlock()
+	if forceClose {
+		_ = c.Close()
+	}
 }
 
 func (p *proxyServer) untrackConn(c io.Closer) {
@@ -927,18 +1031,24 @@ func (p *proxyServer) untrackConn(c io.Closer) {
 
 func (p *proxyServer) closeActiveTunnels() {
 	p.activeMu.Lock()
+	p.closing = true
+	p.forceClosed = true
 	conns := make([]io.Closer, 0, len(p.activeConns))
 	for c := range p.activeConns {
 		conns = append(conns, c)
 	}
 	p.activeMu.Unlock()
 
+	if p.forceCancel != nil {
+		p.forceCancel()
+	}
 	for _, c := range conns {
 		_ = c.Close()
 	}
 }
 
-func (p *proxyServer) waitTunnels(ctx context.Context) {
+func (p *proxyServer) waitTunnels(ctx context.Context) bool {
+	p.markClosing()
 	done := make(chan struct{})
 	go func() {
 		p.tunnelWG.Wait()
@@ -946,10 +1056,29 @@ func (p *proxyServer) waitTunnels(ctx context.Context) {
 	}()
 	select {
 	case <-done:
+		return true
 	case <-ctx.Done():
 		p.closeActiveTunnels()
-		<-done
+		timer := time.NewTimer(tunnelForceCloseGrace)
+		defer timer.Stop()
+		select {
+		case <-done:
+			return true
+		case <-timer.C:
+			slog.Warn("timed out waiting for active tunnels to close")
+			return false
+		}
 	}
+}
+
+func (p *proxyServer) shutdown(ctx context.Context, httpsSrv *http.Server) {
+	p.markClosing()
+	if err := httpsSrv.Shutdown(ctx); err != nil {
+		slog.Warn("HTTPS server shutdown timeout, closing active tunnels", "error", err)
+		p.closeActiveTunnels()
+		_ = httpsSrv.Close()
+	}
+	p.waitTunnels(ctx)
 }
 
 func (p *proxyServer) isSelfHost(hostport string) bool {
