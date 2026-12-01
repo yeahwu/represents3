@@ -49,6 +49,14 @@ cp .env.example .env
 ## Build & Run Locally
 
 ```bash
+go test ./...
+go build
+./represents3 --config .env
+```
+
+Or with Make:
+
+```bash
 make tidy
 make test
 make build
