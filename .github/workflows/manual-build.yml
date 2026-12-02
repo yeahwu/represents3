@@ -15,9 +15,9 @@ on:
         required: true
         default: all
       go_version:
-        description: Go version (for example 1.23.x)
+        description: Go version (for example 1.27.x)
         required: true
-        default: "1.23.x"
+        default: "1.27.x"
       app_version:
         description: Application version (leave empty to derive from tag/git)
         required: false
@@ -85,7 +85,7 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           SHA: ${{ github.sha }}
         run: |
-          GO_VER="${INPUT_GO_VERSION:-1.23.x}"
+          GO_VER="${INPUT_GO_VERSION:-1.27.x}"
           COMMIT="${SHA::7}"
           BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
