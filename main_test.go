@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/base64"
@@ -18,8 +19,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"golang.org/x/net/http2"
 )
 
 func basicAuthHeader(user, pass string) string {
@@ -41,10 +40,7 @@ func startTestProxy(t *testing.T, allowPrivate bool) (*proxyServer, *httptest.Se
 
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(ps.handle))
 	srv.EnableHTTP2 = true
-	h2Srv := &http2.Server{MaxConcurrentStreams: 64}
-	if err := http2.ConfigureServer(srv.Config, h2Srv); err != nil {
-		t.Fatalf("configure http2: %v", err)
-	}
+	srv.Config.HTTP2 = &http.HTTP2Config{MaxConcurrentStreams: 64}
 	srv.StartTLS()
 	t.Cleanup(func() {
 		srv.Close()
@@ -52,6 +48,25 @@ func startTestProxy(t *testing.T, allowPrivate bool) (*proxyServer, *httptest.Se
 		ps.transport.CloseIdleConnections()
 	})
 	return ps, srv
+}
+
+func dialH2ClientConn(t *testing.T, addr string) *http.ClientConn {
+	t.Helper()
+	var protos http.Protocols
+	protos.SetHTTP2(true)
+	tr := &http.Transport{
+		Protocols:       &protos,
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+	}
+	cc, err := tr.NewClientConn(context.Background(), "https", addr)
+	if err != nil {
+		t.Fatalf("new h2 client conn: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = cc.Close()
+		tr.CloseIdleConnections()
+	})
+	return cc
 }
 
 func TestConnectHTTP1Tunnel(t *testing.T) {
@@ -72,13 +87,14 @@ func TestConnectHTTP1Tunnel(t *testing.T) {
 	tlsCfg.InsecureSkipVerify = true
 	tlsCfg.NextProtos = []string{"http/1.1"}
 
+	var protos http.Protocols
+	protos.SetHTTP1(true)
 	client := &http.Client{
 		Timeout: 5 * time.Second,
 		Transport: &http.Transport{
-			Proxy:             http.ProxyURL(proxyURL),
-			TLSClientConfig:   tlsCfg,
-			ForceAttemptHTTP2: false,
-			TLSNextProto:      make(map[string]func(string, *tls.Conn) http.RoundTripper),
+			Proxy:           http.ProxyURL(proxyURL),
+			TLSClientConfig: tlsCfg,
+			Protocols:       &protos,
 		},
 	}
 
@@ -121,32 +137,14 @@ func TestConnectHTTP2Tunnel(t *testing.T) {
 	defer upstream.Close()
 
 	_, proxySrv := startTestProxy(t, true)
-
-	tlsConn, err := tls.Dial("tcp", proxySrv.Listener.Addr().String(), &tls.Config{
-		InsecureSkipVerify: true,
-		NextProtos:         []string{"h2"},
-	})
-	if err != nil {
-		t.Fatalf("tls dial proxy: %v", err)
-	}
-	defer tlsConn.Close()
-
-	if proto := tlsConn.ConnectionState().NegotiatedProtocol; proto != "h2" {
-		t.Fatalf("expected negotiated protocol h2, got %q", proto)
-	}
-
-	h2Tr := &http2.Transport{}
-	h2Conn, err := h2Tr.NewClientConn(tlsConn)
-	if err != nil {
-		t.Fatalf("new h2 client conn: %v", err)
-	}
+	h2Conn := dialH2ClientConn(t, proxySrv.Listener.Addr().String())
 
 	upstreamURL, _ := url.Parse(upstream.URL)
 	pr, pw := io.Pipe()
 
 	connectReq := &http.Request{
 		Method: http.MethodConnect,
-		URL:    &url.URL{Host: upstreamURL.Host},
+		URL:    &url.URL{Scheme: "https", Host: upstreamURL.Host},
 		Host:   upstreamURL.Host,
 		Header: http.Header{
 			"Proxy-Authorization": []string{basicAuthHeader("alice", "s3cr#tPass")},
@@ -227,6 +225,22 @@ func TestHTTPForwardingAndSecurity(t *testing.T) {
 		}
 	})
 
+	t.Run("CONNECT to self host is blocked with 400", func(t *testing.T) {
+		for _, selfTarget := range []string{"proxy.test.local:443", "PROXY.TEST.LOCAL.:443"} {
+			req, _ := http.NewRequest(http.MethodConnect, proxySrv.URL, http.NoBody)
+			req.Host = selfTarget
+			req.Header.Set("Proxy-Authorization", basicAuthHeader("alice", "s3cr#tPass"))
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("CONNECT self-loop check (%s) failed: %v", selfTarget, err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("expected 400 for self-loop CONNECT (%s), got %d", selfTarget, resp.StatusCode)
+			}
+		}
+	})
+
 	t.Run("HTTP/2 plain HTTP forwarding strips Proxy-Authorization", func(t *testing.T) {
 		upstreamURL, _ := url.Parse(upstream.URL)
 		req, _ := http.NewRequest(http.MethodGet, proxySrv.URL+"/hello", nil)
@@ -253,12 +267,17 @@ func TestSSRFProtection(t *testing.T) {
 		"127.0.0.1",
 		"::1",
 		"::ffff:127.0.0.1",
+		"0.0.0.0",
+		"0.0.0.1",
 		"10.0.0.1",
 		"172.16.5.4",
 		"192.168.1.1",
 		"169.254.169.254",
 		"100.64.1.1",
-		"0.0.0.0",
+		"198.18.0.1",
+		"255.255.255.255",
+		"64:ff9b::7f00:1",
+		"2002:7f00:1::",
 	}
 	for _, raw := range blocked {
 		ip := netip.MustParseAddr(raw)
@@ -275,7 +294,6 @@ func TestSSRFProtection(t *testing.T) {
 		}
 	}
 
-	// End-to-end check: AllowPrivateIPs=false blocks dialing 127.0.0.1
 	localUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -301,7 +319,7 @@ func TestSSRFProtection(t *testing.T) {
 func TestAuthRateLimiter(t *testing.T) {
 	lim := newAuthLimiter()
 	now := time.Now()
-	ip := "203.0.113.9"
+	ip := "203.0.113.9:51234"
 
 	for i := 0; i < authMaxFailures-1; i++ {
 		if lim.recordFailure(ip, now) {
@@ -311,11 +329,25 @@ func TestAuthRateLimiter(t *testing.T) {
 	if !lim.recordFailure(ip, now) {
 		t.Fatal("expected IP to become blocked at authMaxFailures")
 	}
-	if !lim.isBlocked(ip, now.Add(1*time.Minute)) {
+	if !lim.isBlocked("203.0.113.9:60000", now.Add(1*time.Minute)) {
 		t.Fatal("expected IP to remain blocked within penalty window")
 	}
 	if lim.isBlocked(ip, now.Add(authBlockPenalty+time.Second)) {
 		t.Fatal("expected block to expire after penalty window")
+	}
+
+	// IPv6 /64 rotation should aggregate into the same bucket.
+	for i := 1; i < authMaxFailures; i++ {
+		addr := fmt.Sprintf("[2001:db8:abcd:1234::%x]:40000", i)
+		if lim.recordFailure(addr, now) {
+			t.Fatalf("IPv6 /64 blocked prematurely at attempt %d", i)
+		}
+	}
+	if !lim.recordFailure("[2001:db8:abcd:1234::ffff]:40000", now) {
+		t.Fatal("expected IPv6 /64 rotation to become blocked at authMaxFailures")
+	}
+	if !lim.isBlocked("[2001:db8:abcd:1234::9999]:50000", now.Add(30*time.Second)) {
+		t.Fatal("expected rotated IPv6 in same /64 to be blocked")
 	}
 }
 
@@ -333,6 +365,50 @@ func TestNormalizeConnectTarget(t *testing.T) {
 			t.Errorf("normalizeConnectTarget(%q) = (%q, %v), want (%q, nil)", in, got, err, want)
 		}
 	}
+	if _, err := normalizeConnectTarget("bad:host:port"); err == nil {
+		t.Error("expected error for malformed multi-colon non-IPv6 target")
+	}
+}
+
+func TestNewLogger(t *testing.T) {
+	t.Run("json format and debug level", func(t *testing.T) {
+		var buf bytes.Buffer
+		l, err := newLogger("debug", "json", true, &buf)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		l.Debug("hello", "k", "v")
+		out := buf.String()
+		if !strings.Contains(out, `"msg":"hello"`) || !strings.Contains(out, `"source"`) {
+			t.Fatalf("unexpected log output: %s", out)
+		}
+	})
+
+	t.Run("text format and warning alias", func(t *testing.T) {
+		var buf bytes.Buffer
+		l, err := newLogger("warning", "text", false, &buf)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		l.Info("should be filtered")
+		l.Warn("should appear")
+		out := buf.String()
+		if strings.Contains(out, "should be filtered") {
+			t.Fatalf("expected info log to be filtered, got: %s", out)
+		}
+		if !strings.Contains(out, "should appear") {
+			t.Fatalf("expected warn log, got: %s", out)
+		}
+	})
+
+	t.Run("invalid level and format", func(t *testing.T) {
+		if _, err := newLogger("verbose", "text", false, nil); err == nil {
+			t.Fatal("expected error for invalid level")
+		}
+		if _, err := newLogger("info", "xml", false, nil); err == nil {
+			t.Fatal("expected error for invalid format")
+		}
+	})
 }
 
 func TestLoadEnvFileAndValidation(t *testing.T) {
@@ -378,7 +454,6 @@ func TestLoadEnvFileAndValidation(t *testing.T) {
 		t.Errorf("expected process env precedence, got %q", got)
 	}
 
-	// Open-proxy guard check
 	cfg := config{
 		ProxyDomains:         "proxy.yourdomain.com",
 		UpstreamDialTimeout:  5 * time.Second,
@@ -480,7 +555,7 @@ func TestHTTP2ForwardingPreservesEscapedPath(t *testing.T) {
 	}
 }
 
-func startFloodUpstream(t *testing.T) net.Listener {
+func startFloodUpstream(t *testing.T, chunkSize int) net.Listener {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -488,7 +563,7 @@ func startFloodUpstream(t *testing.T) net.Listener {
 	}
 	t.Cleanup(func() { _ = ln.Close() })
 	go func() {
-		buf := make([]byte, 64*1024)
+		buf := make([]byte, chunkSize)
 		for {
 			c, err := ln.Accept()
 			if err != nil {
@@ -508,28 +583,16 @@ func startFloodUpstream(t *testing.T) net.Listener {
 }
 
 func TestShutdownUnblocksStalledH2Tunnel(t *testing.T) {
-	ln := startFloodUpstream(t)
+	ln := startFloodUpstream(t, 64*1024)
 	ps, proxySrv := startTestProxy(t, true)
+	cc := dialH2ClientConn(t, proxySrv.Listener.Addr().String())
 
-	tlsConn, err := tls.Dial("tcp", proxySrv.Listener.Addr().String(), &tls.Config{
-		InsecureSkipVerify: true,
-		NextProtos:         []string{"h2"},
-	})
-	if err != nil {
-		t.Fatalf("tls dial: %v", err)
-	}
-	defer tlsConn.Close()
-
-	cc, err := (&http2.Transport{}).NewClientConn(tlsConn)
-	if err != nil {
-		t.Fatalf("h2 client conn: %v", err)
-	}
 	pr, pw := io.Pipe()
 	defer pw.Close()
 
 	resp, err := cc.RoundTrip(&http.Request{
 		Method: http.MethodConnect,
-		URL:    &url.URL{Host: ln.Addr().String()},
+		URL:    &url.URL{Scheme: "https", Host: ln.Addr().String()},
 		Host:   ln.Addr().String(),
 		Header: http.Header{"Proxy-Authorization": []string{basicAuthHeader("alice", "s3cr#tPass")}},
 		Body:   pr,
@@ -538,7 +601,7 @@ func TestShutdownUnblocksStalledH2Tunnel(t *testing.T) {
 		t.Fatalf("connect failed: err=%v resp=%v", err, resp)
 	}
 
-	time.Sleep(300 * time.Millisecond)
+	time.Sleep(250 * time.Millisecond)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
@@ -552,74 +615,87 @@ func TestShutdownUnblocksStalledH2Tunnel(t *testing.T) {
 	select {
 	case <-done:
 	case <-time.After(3 * time.Second):
-		_ = tlsConn.Close()
+		_ = cc.Close()
 		<-done
 		t.Fatal("shutdown hung on stalled H2 tunnel")
 	}
 }
 
 func TestTunnelWriteIdleTimeout(t *testing.T) {
-	ln := startFloodUpstream(t)
+	for _, tc := range []struct {
+		name      string
+		chunkSize int
+	}{
+		{name: "large_64k_chunks", chunkSize: 64 * 1024},
+		{name: "small_1k_chunks_via_bufio_flush", chunkSize: 1024},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ln := startFloodUpstream(t, tc.chunkSize)
 
-	cfg := config{
-		ProxyDomains:         "proxy.test.local",
-		ProxyUser:            "alice",
-		ProxyPass:            "s3cr#tPass",
-		AllowPrivateIPs:      true,
-		UpstreamDialTimeout:  5 * time.Second,
-		TunnelIdleTimeout:    200 * time.Millisecond,
-		MaxConcurrentTunnels: 1,
-	}
-	ps := newProxyServer(cfg, []string{"proxy.test.local"})
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(ps.handle))
-	srv.EnableHTTP2 = true
-	h2Srv := &http2.Server{
-		MaxConcurrentStreams:         16,
-		MaxUploadBufferPerConnection: 64 * 1024,
-		MaxUploadBufferPerStream:     64 * 1024,
-	}
-	if err := http2.ConfigureServer(srv.Config, h2Srv); err != nil {
-		t.Fatalf("configure http2: %v", err)
-	}
-	srv.StartTLS()
-	defer func() {
-		srv.Close()
-		ps.closeActiveTunnels()
-	}()
+			cfg := config{
+				ProxyDomains:         "proxy.test.local",
+				ProxyUser:            "alice",
+				ProxyPass:            "s3cr#tPass",
+				AllowPrivateIPs:      true,
+				UpstreamDialTimeout:  5 * time.Second,
+				TunnelIdleTimeout:    200 * time.Millisecond,
+				MaxConcurrentTunnels: 1,
+			}
+			ps := newProxyServer(cfg, []string{"proxy.test.local"})
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(ps.handle))
+			srv.EnableHTTP2 = true
+			srv.Config.HTTP2 = &http.HTTP2Config{
+				MaxConcurrentStreams:          16,
+				MaxReceiveBufferPerConnection: 64 * 1024,
+				MaxReceiveBufferPerStream:     64 * 1024,
+			}
+			srv.StartTLS()
+			defer func() {
+				srv.Close()
+				ps.closeActiveTunnels()
+			}()
 
-	tlsConn, err := tls.Dial("tcp", srv.Listener.Addr().String(), &tls.Config{
-		InsecureSkipVerify: true,
-		NextProtos:         []string{"h2"},
-	})
-	if err != nil {
-		t.Fatalf("tls dial: %v", err)
-	}
-	defer tlsConn.Close()
+			var protos http.Protocols
+			protos.SetHTTP2(true)
+			tr := &http.Transport{
+				Protocols:       &protos,
+				TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+				HTTP2: &http.HTTP2Config{
+					MaxReceiveBufferPerConnection: 64 * 1024,
+					MaxReceiveBufferPerStream:     64 * 1024,
+				},
+			}
+			cc, err := tr.NewClientConn(context.Background(), "https", srv.Listener.Addr().String())
+			if err != nil {
+				t.Fatalf("new h2 client conn: %v", err)
+			}
+			defer func() {
+				_ = cc.Close()
+				tr.CloseIdleConnections()
+			}()
 
-	cc, err := (&http2.Transport{}).NewClientConn(tlsConn)
-	if err != nil {
-		t.Fatalf("h2 client conn: %v", err)
-	}
-	pr, pw := io.Pipe()
-	defer pw.Close()
+			pr, pw := io.Pipe()
+			defer pw.Close()
 
-	resp, err := cc.RoundTrip(&http.Request{
-		Method: http.MethodConnect,
-		URL:    &url.URL{Host: ln.Addr().String()},
-		Host:   ln.Addr().String(),
-		Header: http.Header{"Proxy-Authorization": []string{basicAuthHeader("alice", "s3cr#tPass")}},
-		Body:   pr,
-	})
-	if err != nil || resp.StatusCode != http.StatusOK {
-		t.Fatalf("connect failed: err=%v resp=%v", err, resp)
-	}
+			resp, err := cc.RoundTrip(&http.Request{
+				Method: http.MethodConnect,
+				URL:    &url.URL{Scheme: "https", Host: ln.Addr().String()},
+				Host:   ln.Addr().String(),
+				Header: http.Header{"Proxy-Authorization": []string{basicAuthHeader("alice", "s3cr#tPass")}},
+				Body:   pr,
+			})
+			if err != nil || resp.StatusCode != http.StatusOK {
+				t.Fatalf("connect failed: err=%v resp=%v", err, resp)
+			}
 
-	deadline := time.Now().Add(3 * time.Second)
-	for len(ps.tunnelSem) > 0 && time.Now().Before(deadline) {
-		time.Sleep(25 * time.Millisecond)
-	}
-	if len(ps.tunnelSem) != 0 {
-		t.Fatal("stalled H2 tunnel was not reclaimed after write idle timeout")
+			deadline := time.Now().Add(3 * time.Second)
+			for len(ps.tunnelSem) > 0 && time.Now().Before(deadline) {
+				time.Sleep(25 * time.Millisecond)
+			}
+			if len(ps.tunnelSem) != 0 {
+				t.Fatal("stalled H2 tunnel was not reclaimed after write idle timeout")
+			}
+		})
 	}
 }
 
@@ -666,5 +742,42 @@ func TestConcurrentConnectDuringShutdownRace(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 after closing, got %d", resp.StatusCode)
+	}
+}
+
+func BenchmarkAuthorizedFastPath(b *testing.B) {
+	ps := newProxyServer(config{
+		ProxyDomains:         "proxy.test.local",
+		ProxyUser:            "alice",
+		ProxyPass:            "s3cr#tPass-long-password-1234567890",
+		UpstreamDialTimeout:  5 * time.Second,
+		MaxConcurrentTunnels: 64,
+	}, []string{"proxy.test.local"})
+	hdr := basicAuthHeader("alice", "s3cr#tPass-long-password-1234567890")
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if !ps.authorized(hdr) {
+			b.Fatal("expected authorized")
+		}
+	}
+}
+
+func BenchmarkCopyStream64K(b *testing.B) {
+	payload := bytes.Repeat([]byte("x"), 1<<20) // 1 MiB per op
+	var (
+		act tunnelActivity
+		r   bytes.Reader
+	)
+
+	b.SetBytes(int64(len(payload)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		r.Reset(payload)
+		if _, err := copyStream(io.Discard, &r, &act, &act.upWriteAt); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
