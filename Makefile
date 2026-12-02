@@ -45,7 +45,7 @@ service-install:
 	sudo install -d -m 0750 -o root -g represents3 /etc/represents3
 	sudo install -d -m 0700 -o represents3 -g represents3 /var/lib/represents3
 	@if [ ! -f /etc/represents3/env ]; then \
-		sudo install -m 0600 -o represents3 -g represents3 .env.example /etc/represents3/env; \
+		sudo install -m 0640 -o root -g represents3 .env.example /etc/represents3/env; \
 		echo "Created /etc/represents3/env from .env.example (please edit before starting)"; \
 	else \
 		echo "Keeping existing /etc/represents3/env"; \

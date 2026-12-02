@@ -2,13 +2,13 @@
 
 A high-performance, Go-based HTTPS forward proxy supporting both **HTTP/2** and **HTTP/1.1**:
 
-- **HTTP/2 & HTTP/1.1 `CONNECT` tunnels** (multiplexed streams on H2, zero-extra-copy hijacked tunnels on H1)
-- Standard HTTP forward-proxy requests (`GET http://...`) with streaming/SSE flush & trailer support
-- Constant-time Basic Authentication (`Proxy-Authorization`) + per-IP brute-force rate limiting
-- **SSRF & DNS-rebinding protection** (blocks loopback, RFC1918 private, link-local, and CGNAT IPs by default)
+- **HTTP/2 & HTTP/1.1 `CONNECT` tunnels** (native Go `http.HTTP2Config` with 4MiB/16MiB BDP windows on H2, hijacked tunnels on H1)
+- Standard HTTP forward-proxy requests (`GET http://...`) powered by `httputil.ReverseProxy` (WebSocket/`101`, `1xx`, streaming/SSE & trailer support)
+- Constant-time Basic Authentication (`Proxy-Authorization`) + lock-free fast-path per-IP / IPv6-`/64` brute-force rate limiting
+- **SSRF, proxy-loop & DNS-rebinding protection** (blocks loopback, `0.0.0.0/8`, RFC1918, link-local, CGNAT, NAT64, reserved IPs, and self-loop targets)
 - **Anti-probing camouflage** (returns plain `404` for direct origin scans without exposing `407 Proxy-Authenticate`)
 - Automatic Let's Encrypt certificates via `autocert` (**TLS-ALPN-01** on `:443` + **HTTP-01** on `:80`)
-- Pooled 32KB buffers (`sync.Pool`), bidirectional idle timeout, concurrency cap, and graceful tunnel draining
+- Pooled 64KB tunnel buffers (`sync.Pool`), zero-syscall-per-packet idle/write-stall watchdog, Multipath TCP (MPTCP) + TCP keep-alive tuning, and graceful draining
 - Built-in `--config` / `-c` `.env` file loader and `--version` / `-v` version output
 
 ## CLI Options
