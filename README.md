@@ -1,15 +1,13 @@
 # represents3
 
-A high-performance, Go-based HTTPS forward proxy supporting both **HTTP/2** and **HTTP/1.1**:
+A lightweight, high-performance HTTPS forward proxy written in Go, supporting both **HTTP/2** and **HTTP/1.1**.
 
-- **HTTP/2 & HTTP/1.1 `CONNECT` tunnels** (native Go `http.HTTP2Config` with 4MiB/16MiB BDP windows on H2, hijacked tunnels on H1)
-- Standard HTTP forward-proxy requests (`GET http://...`) powered by `httputil.ReverseProxy` (WebSocket/`101`, `1xx`, streaming/SSE & trailer support)
-- Constant-time Basic Authentication (`Proxy-Authorization`) + lock-free fast-path per-IP / IPv6-`/64` brute-force rate limiting
-- **SSRF, proxy-loop & DNS-rebinding protection** (blocks loopback, `0.0.0.0/8`, RFC1918, link-local, CGNAT, NAT64, reserved IPs, and self-loop targets)
-- **Anti-probing camouflage** (returns plain `404` for direct origin scans without exposing `407 Proxy-Authenticate`)
-- Automatic Let's Encrypt certificates via `autocert` (**TLS-ALPN-01** on `:443` + **HTTP-01** on `:80`)
-- Pooled 64KB tunnel buffers (`sync.Pool`), zero-syscall-per-packet idle/write-stall watchdog, Multipath TCP (MPTCP) + TCP keep-alive tuning, and graceful draining
-- Built-in `--config` / `-c` `.env` file loader and `--version` / `-v` version output
+- **HTTP/2 & HTTP/1.1 proxy** — multiplexed `CONNECT` tunnels, plain HTTP forwarding, and WebSocket support
+- **Automatic HTTPS** — zero-config Let's Encrypt certificates with auto-renewal (works on `:443` alone or with `:80`)
+- **Anti-probing** — returns a plain `404` to direct scans instead of leaking proxy headers
+- **Built-in security** — Basic Auth with brute-force rate limiting, plus private/internal IP blocking (SSRF protection)
+- **Fast & low-overhead** — tuned for high-latency links with pooled buffers, large HTTP/2 windows, and MPTCP support
+- **Easy deployment** — single static binary with `.env` config, Docker, and systemd support
 
 ## CLI Options
 
