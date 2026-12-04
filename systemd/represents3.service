@@ -27,7 +27,6 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/lib/represents3
 
 StandardOutput=journal
 StandardError=journal

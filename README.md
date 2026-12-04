@@ -89,7 +89,7 @@ make service-start
 make service-status
 ```
 
-The systemd unit runs as an unprivileged `represents3` user with `CAP_NET_BIND_SERVICE` and stores certificates in `/var/lib/represents3`.
+The systemd unit runs as an unprivileged `represents3` user with `CAP_NET_BIND_SERVICE` and stores certificates in `/var/lib/represents3/cert-cache`.
 
 ## Client Verification
 

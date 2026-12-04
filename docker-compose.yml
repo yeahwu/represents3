@@ -4,6 +4,8 @@ services:
       context: .
       args:
         VERSION: ${VERSION:-dev}
+        COMMIT: ${COMMIT:-none}
+        BUILD_TIME: ${BUILD_TIME:-unknown}
     container_name: represents3
     restart: unless-stopped
     env_file:

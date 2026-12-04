@@ -47,10 +47,11 @@ const (
 	h2StreamRecvWindow     = 4 << 20  // 4 MiB per stream (~160 Mbps @ 200ms RTT)
 	h2ConnRecvWindow       = 16 << 20 // 16 MiB per connection (~640 Mbps @ 200ms RTT)
 
-	authFailWindow   = 1 * time.Minute
-	authBlockPenalty = 3 * time.Minute
-	authMaxFailures  = 15
-	authMaxEntries   = 16384
+	authFailWindow       = 1 * time.Minute
+	authBlockPenalty     = 3 * time.Minute
+	authSweepMinInterval = 30 * time.Second
+	authMaxFailures      = 15
+	authMaxEntries       = 16384
 )
 
 var (
@@ -106,7 +107,7 @@ var tcpKeepAlive = net.KeepAliveConfig{
 }
 
 type config struct {
-	ProxyDomains         string
+	Domains              []string
 	ProxyUser            string
 	ProxyPass            string
 	AllowNoAuth          bool
@@ -137,7 +138,6 @@ type proxyServer struct {
 	tunnelWG    sync.WaitGroup
 	closingMu   sync.Mutex
 	closing     atomic.Bool
-	forced      atomic.Bool
 	forceCtx    context.Context
 	forceCancel context.CancelFunc
 }
@@ -224,13 +224,16 @@ func (l *authLimiter) recordFailure(addr string, now time.Time) bool {
 		e.fails++
 		if e.fails >= authMaxFailures {
 			e.blockedUntil = now.Add(authBlockPenalty)
+			e.fails = 0
 			return true
 		}
 		return false
 	}
 
 	if len(l.entries) >= authMaxEntries {
-		l.sweepLocked(now)
+		if now.Sub(l.lastCleanup) >= authSweepMinInterval {
+			l.sweepLocked(now)
+		}
 		if len(l.entries) >= authMaxEntries {
 			for k := range l.entries {
 				delete(l.entries, k)
@@ -320,11 +323,10 @@ func main() {
 		slog.Warn("proxy authentication is DISABLED (ALLOW_NO_AUTH=true)")
 	}
 
-	domains := splitAndTrim(cfg.ProxyDomains)
 	manager := &autocert.Manager{
 		Prompt:     autocert.AcceptTOS,
 		Cache:      autocert.DirCache(cfg.CertCacheDir),
-		HostPolicy: autocert.HostWhitelist(domains...),
+		HostPolicy: autocert.HostWhitelist(cfg.Domains...),
 		Email:      cfg.AcmeEmail,
 	}
 	if cfg.AcmeStaging {
@@ -332,8 +334,8 @@ func main() {
 		slog.Info("ACME staging enabled")
 	}
 
-	ps := newProxyServer(cfg, domains)
 	httpErrLog := slog.NewLogLogger(logger.Handler(), slog.LevelWarn)
+	ps := newProxyServer(cfg, httpErrLog)
 
 	tlsCfg := manager.TLSConfig()
 	tlsCfg.MinVersion = tls.VersionTLS12
@@ -350,7 +352,7 @@ func main() {
 	}
 
 	var httpSrv *http.Server
-	if cfg.ListenHTTP != "" && !strings.EqualFold(cfg.ListenHTTP, "off") {
+	if !strings.EqualFold(cfg.ListenHTTP, "off") {
 		httpSrv = &http.Server{
 			Addr:              cfg.ListenHTTP,
 			Handler:           manager.HTTPHandler(http.NotFoundHandler()),
@@ -363,38 +365,46 @@ func main() {
 		}
 	}
 
+	listenCfg := net.ListenConfig{KeepAliveConfig: tcpKeepAlive}
+
+	var httpLn net.Listener
+	if httpSrv != nil {
+		var err error
+		httpLn, err = listenCfg.Listen(context.Background(), "tcp", cfg.ListenHTTP)
+		if err != nil {
+			slog.Error("HTTP listen failed", "addr", cfg.ListenHTTP, "error", err)
+			os.Exit(1)
+		}
+	}
+
+	httpsLn, err := listenCfg.Listen(context.Background(), "tcp", cfg.ListenHTTPS)
+	if err != nil {
+		if httpLn != nil {
+			_ = httpLn.Close()
+		}
+		slog.Error("HTTPS listen failed", "addr", cfg.ListenHTTPS, "error", err)
+		os.Exit(1)
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	listenCfg := net.ListenConfig{KeepAliveConfig: tcpKeepAlive}
-	listenCfg.SetMultipathTCP(true)
 	errCh := make(chan error, 2)
-
 	if httpSrv != nil {
 		go func() {
-			ln, err := listenCfg.Listen(context.Background(), "tcp", cfg.ListenHTTP)
-			if err != nil {
-				errCh <- fmt.Errorf("http listen: %w", err)
-				return
-			}
 			slog.Info("ACME HTTP challenge listening", "addr", cfg.ListenHTTP)
-			if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			if err := httpSrv.Serve(httpLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				errCh <- fmt.Errorf("http server: %w", err)
 			}
 		}()
 	}
 
 	go func() {
-		ln, err := listenCfg.Listen(context.Background(), "tcp", cfg.ListenHTTPS)
-		if err != nil {
-			errCh <- fmt.Errorf("https listen: %w", err)
-			return
-		}
 		slog.Info("HTTPS forward proxy listening",
 			"version", version, "commit", commit, "addr", cfg.ListenHTTPS,
-			"domains", domains, "http2", true, "max_tunnels", cfg.MaxConcurrentTunnels,
+			"domains", cfg.Domains, "http2", true, "max_tunnels", cfg.MaxConcurrentTunnels,
 		)
-		if err := httpsSrv.ServeTLS(ln, "", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := httpsSrv.ServeTLS(httpsLn, "", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- fmt.Errorf("https server: %w", err)
 		}
 	}()
@@ -425,6 +435,7 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	ps.shutdown(shutdownCtx, httpsSrv)
 	cancel()
+	ps.forceCancel()
 	stopWG.Wait()
 	ps.transport.CloseIdleConnections()
 
@@ -446,19 +457,22 @@ func newHTTP2Config(maxStreams int) *http.HTTP2Config {
 	}
 }
 
-func newProxyServer(cfg config, domains []string) *proxyServer {
+func newProxyServer(cfg config, httpErrLog *log.Logger) *proxyServer {
 	dialer := &net.Dialer{
 		Timeout:         cfg.UpstreamDialTimeout,
 		KeepAliveConfig: tcpKeepAlive,
 		Control:         safeDialControl(cfg.AllowPrivateIPs),
 	}
-	dialer.SetMultipathTCP(true)
 
-	selfHosts := make([]string, 0, len(domains))
-	for _, d := range domains {
+	selfHosts := make([]string, 0, len(cfg.Domains))
+	for _, d := range cfg.Domains {
 		if h := stripHost(d); h != "" {
 			selfHosts = append(selfHosts, h)
 		}
+	}
+
+	if httpErrLog == nil {
+		httpErrLog = slog.NewLogLogger(slog.Default().Handler(), slog.LevelWarn)
 	}
 
 	forceCtx, forceCancel := context.WithCancel(context.Background())
@@ -485,7 +499,6 @@ func newProxyServer(cfg config, domains []string) *proxyServer {
 		dialer:      dialer,
 		transport:   tr,
 		selfHosts:   selfHosts,
-		authGuard:   newAuthLimiter(),
 		idleTimeout: cfg.TunnelIdleTimeout,
 		tunnelSem:   make(chan struct{}, cfg.MaxConcurrentTunnels),
 		forceCtx:    forceCtx,
@@ -495,6 +508,7 @@ func newProxyServer(cfg config, domains []string) *proxyServer {
 	ps.httpProxy = &httputil.ReverseProxy{
 		Transport:  tr,
 		BufferPool: reverseProxyBufPool{},
+		ErrorLog:   httpErrLog,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			if !pr.Out.URL.IsAbs() {
 				pr.Out.URL.Scheme = "http"
@@ -507,17 +521,24 @@ func newProxyServer(cfg config, domains []string) *proxyServer {
 			pr.Out.Host = pr.Out.URL.Host
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			if errors.Is(err, context.Canceled) {
+				return
+			}
+			target := r.URL.Host
+			if target == "" {
+				target = r.Host
+			}
 			slog.Warn("HTTP upstream error",
 				"proto", r.Proto, "client", r.RemoteAddr,
-				"method", r.Method, "target", r.URL.Host, "error", err,
+				"method", r.Method, "target", target, "error", err,
 			)
 			http.Error(w, "upstream request failed", http.StatusBadGateway)
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			if r := resp.Request; r != nil && slog.Default().Enabled(r.Context(), slog.LevelInfo) {
 				slog.Info("HTTP request proxied",
-					"proto", r.Proto, "method", r.Method,
-					"host", r.URL.Host, "status", resp.StatusCode,
+					"proto", r.Proto, "client", r.RemoteAddr, "method", r.Method,
+					"target", r.URL.Host, "status", resp.StatusCode,
 				)
 			}
 			return nil
@@ -526,6 +547,7 @@ func newProxyServer(cfg config, domains []string) *proxyServer {
 
 	if cfg.ProxyUser != "" || cfg.ProxyPass != "" {
 		ps.authEnabled = true
+		ps.authGuard = newAuthLimiter()
 		token := base64.StdEncoding.EncodeToString([]byte(cfg.ProxyUser + ":" + cfg.ProxyPass))
 		ps.authHash = sha256.Sum256([]byte(token))
 	}
@@ -695,7 +717,7 @@ func (p *proxyServer) handleConnectH2(w http.ResponseWriter, r *http.Request, ds
 	defer stopReq()
 
 	p.pipeTunnel(r, dst, target, start, r.Body, h2FlushWriter{w: w, rc: rc}, abort,
-		func() { _ = rc.SetReadDeadline(time.Now().Add(halfCloseDrainTimeout)) },
+		func() { _ = r.Body.Close() },
 	)
 }
 
@@ -749,15 +771,25 @@ func (p *proxyServer) pipeTunnel(
 		slog.Debug("CONNECT tunnel established", "proto", r.Proto, "client", r.RemoteAddr, "target", target)
 	}
 
-	var act tunnelActivity
-	stopIdle := act.startWatchdog(p.idleTimeout, abort)
+	var (
+		act      *tunnelActivity
+		upSlot   *atomic.Int64
+		dnSlot   *atomic.Int64
+		stopIdle = func() {}
+	)
+	if p.idleTimeout > 0 {
+		act = &tunnelActivity{start: start}
+		upSlot = &act.upWriteAt
+		dnSlot = &act.dnWriteAt
+		stopIdle = act.startWatchdog(p.idleTimeout, abort)
+	}
 	defer stopIdle()
 
 	var txBytes int64
 	upDone := make(chan struct{})
 	go func() {
 		defer close(upDone)
-		n, err := copyStream(dst, clientReader, &act, &act.upWriteAt)
+		n, err := copyStream(dst, clientReader, act, upSlot)
 		txBytes = n
 		if err == nil {
 			closeWrite(dst)
@@ -766,7 +798,7 @@ func (p *proxyServer) pipeTunnel(
 		}
 	}()
 
-	rxBytes, err := copyStream(clientWriter, dst, &act, &act.dnWriteAt)
+	rxBytes, err := copyStream(clientWriter, dst, act, dnSlot)
 	if err != nil {
 		abort()
 		<-upDone
@@ -807,9 +839,6 @@ func (p *proxyServer) handleHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "proxy loop detected", http.StatusBadRequest)
 			return
 		}
-	} else if r.ProtoMajor < 2 || r.Host == "" || p.isSelfHost(r.Host) {
-		http.Error(w, "bad proxy request", http.StatusBadRequest)
-		return
 	}
 
 	p.httpProxy.ServeHTTP(w, r)
@@ -829,9 +858,17 @@ func (fw h2FlushWriter) Write(p []byte) (int, error) {
 }
 
 type tunnelActivity struct {
+	start     time.Time
 	lastIO    atomic.Int64
 	upWriteAt atomic.Int64
 	dnWriteAt atomic.Int64
+}
+
+func (a *tunnelActivity) nowNs() int64 {
+	if d := time.Since(a.start).Nanoseconds(); d > 0 {
+		return d
+	}
+	return 1
 }
 
 func (a *tunnelActivity) touch(now int64) {
@@ -841,7 +878,10 @@ func (a *tunnelActivity) touch(now int64) {
 }
 
 func (a *tunnelActivity) startWatchdog(idleTimeout time.Duration, onTimeout func()) func() {
-	a.lastIO.Store(time.Now().UnixNano())
+	if a.start.IsZero() {
+		a.start = time.Now()
+	}
+	a.lastIO.Store(a.nowNs())
 	if idleTimeout <= 0 {
 		return func() {}
 	}
@@ -854,7 +894,7 @@ func (a *tunnelActivity) startWatchdog(idleTimeout time.Duration, onTimeout func
 	)
 	var check func()
 	check = func() {
-		cur := time.Now().UnixNano()
+		cur := a.nowNs()
 		rem := timeoutNs - (cur - a.lastIO.Load())
 		if uw := a.upWriteAt.Load(); uw != 0 {
 			rem = min(rem, timeoutNs-(cur-uw))
@@ -862,14 +902,18 @@ func (a *tunnelActivity) startWatchdog(idleTimeout time.Duration, onTimeout func
 		if dw := a.dnWriteAt.Load(); dw != 0 {
 			rem = min(rem, timeoutNs-(cur-dw))
 		}
+		mu.Lock()
+		if stopped {
+			mu.Unlock()
+			return
+		}
 		if rem <= 0 {
+			stopped = true
+			mu.Unlock()
 			onTimeout()
 			return
 		}
-		mu.Lock()
-		if !stopped {
-			timer.Reset(time.Duration(rem))
-		}
+		timer.Reset(time.Duration(rem))
 		mu.Unlock()
 	}
 
@@ -894,11 +938,15 @@ func copyStream(dst io.Writer, src io.Reader, act *tunnelActivity, writeSlot *at
 	for {
 		nr, rerr := src.Read(buf)
 		if nr > 0 {
-			now := time.Now().UnixNano()
-			act.touch(now)
-			writeSlot.Store(now)
+			if act != nil {
+				now := act.nowNs()
+				act.touch(now)
+				writeSlot.Store(now)
+			}
 			nw, werr := dst.Write(buf[:nr])
-			writeSlot.Store(0)
+			if act != nil {
+				writeSlot.Store(0)
+			}
 			total += int64(nw)
 			if werr != nil {
 				return total, werr
@@ -906,7 +954,9 @@ func copyStream(dst io.Writer, src io.Reader, act *tunnelActivity, writeSlot *at
 			if nw != nr {
 				return total, io.ErrShortWrite
 			}
-			act.touch(time.Now().UnixNano())
+			if act != nil {
+				act.touch(act.nowNs())
+			}
 		}
 		if rerr != nil {
 			if errors.Is(rerr, io.EOF) {
@@ -934,16 +984,14 @@ func (p *proxyServer) beginTunnel() bool {
 }
 
 func (p *proxyServer) markClosing() {
-	if !p.closing.Load() {
-		p.closingMu.Lock()
-		p.closing.Store(true)
-		p.closingMu.Unlock()
-	}
+	p.closingMu.Lock()
+	p.closing.Store(true)
+	p.closingMu.Unlock()
 }
 
 func (p *proxyServer) closeActiveTunnels() {
 	p.markClosing()
-	if p.forced.CompareAndSwap(false, true) && p.forceCancel != nil {
+	if p.forceCancel != nil {
 		p.forceCancel()
 	}
 }
@@ -986,12 +1034,12 @@ func stripHost(hostport string) string {
 	host := strings.TrimSpace(hostport)
 	if strings.HasPrefix(host, "[") {
 		if end := strings.IndexByte(host, ']'); end != -1 {
-			return strings.TrimSuffix(host[1:end], ".")
+			return strings.TrimRight(host[1:end], ".")
 		}
 	} else if i := strings.IndexByte(host, ':'); i != -1 && strings.IndexByte(host[i+1:], ':') == -1 {
 		host = host[:i]
 	}
-	return strings.TrimSuffix(host, ".")
+	return strings.TrimRight(host, ".")
 }
 
 func (p *proxyServer) isSelfHost(hostport string) bool {
@@ -1011,21 +1059,37 @@ func normalizeConnectTarget(hostport string) (string, error) {
 	}
 	host, port, err := net.SplitHostPort(hostport)
 	if err != nil {
-		cleanHost := strings.Trim(hostport, "[]")
-		if cleanHost == "" {
-			return "", errors.New("invalid host")
+		if strings.HasPrefix(hostport, "[") || strings.HasSuffix(hostport, "]") {
+			if !strings.HasPrefix(hostport, "[") || !strings.HasSuffix(hostport, "]") {
+				return "", errors.New("invalid bracketed host")
+			}
+			inner := hostport[1 : len(hostport)-1]
+			ip, ipErr := netip.ParseAddr(inner)
+			if ipErr != nil || !ip.Is6() {
+				return "", errors.New("invalid ipv6 host")
+			}
+			return net.JoinHostPort(inner, "443"), nil
 		}
-		if strings.Contains(cleanHost, ":") {
-			if _, ipErr := netip.ParseAddr(cleanHost); ipErr != nil {
+		if strings.Contains(hostport, ":") {
+			ip, ipErr := netip.ParseAddr(hostport)
+			if ipErr != nil || !ip.Is6() {
 				return "", errors.New("invalid host or port")
 			}
+			return net.JoinHostPort(hostport, "443"), nil
 		}
-		return net.JoinHostPort(cleanHost, "443"), nil
+		if strings.ContainsAny(hostport, " \t") {
+			return "", errors.New("invalid host")
+		}
+		return net.JoinHostPort(hostport, "443"), nil
 	}
-	if host == "" || port == "" {
+	if host == "" || port == "" || strings.ContainsAny(host, "[] \t") {
 		return "", errors.New("invalid host or port")
 	}
-	return net.JoinHostPort(host, port), nil
+	p, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || p == 0 {
+		return "", errors.New("invalid port")
+	}
+	return net.JoinHostPort(host, strconv.FormatUint(p, 10)), nil
 }
 
 var blockedPrefixes = []netip.Prefix{
@@ -1040,8 +1104,11 @@ var blockedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("64:ff9b::/96"),    // RFC 6052 Well-Known NAT64
 	netip.MustParsePrefix("64:ff9b:1::/48"),  // RFC 8215 Local-Use NAT64
 	netip.MustParsePrefix("100::/64"),        // RFC 6666 Discard-Only
+	netip.MustParsePrefix("2001::/32"),       // RFC 4380 Teredo
 	netip.MustParsePrefix("2001:db8::/32"),   // RFC 3849 Documentation
 	netip.MustParsePrefix("2002::/16"),       // RFC 3056 6to4
+	netip.MustParsePrefix("fec0::/10"),       // RFC 3879 Deprecated IPv6 site-local
+	netip.MustParsePrefix("::ffff:0:0:0/96"), // RFC 2765 IPv4-translated
 }
 
 func isBlockedTargetIP(ip netip.Addr) bool {
@@ -1149,6 +1216,9 @@ func parseEnvValue(v string) (string, error) {
 				continue
 			}
 			if v[i] == '"' {
+				if rest := strings.TrimSpace(v[i+1:]); rest != "" && !strings.HasPrefix(rest, "#") {
+					return "", errors.New("unexpected characters after closing double quote")
+				}
 				return strconv.Unquote(v[:i+1])
 			}
 		}
@@ -1158,6 +1228,9 @@ func parseEnvValue(v string) (string, error) {
 		end := strings.IndexByte(v[1:], '\'')
 		if end == -1 {
 			return "", errors.New("unterminated single quote")
+		}
+		if rest := strings.TrimSpace(v[end+2:]); rest != "" && !strings.HasPrefix(rest, "#") {
+			return "", errors.New("unexpected characters after closing single quote")
 		}
 		return v[1 : end+1], nil
 	}
@@ -1170,6 +1243,26 @@ func parseEnvValue(v string) (string, error) {
 }
 
 func loadConfig() (config, error) {
+	domains, err := parseDomains(os.Getenv("PROXY_DOMAINS"))
+	if err != nil {
+		return config{}, err
+	}
+	allowNoAuth, err := boolEnv("ALLOW_NO_AUTH", false)
+	if err != nil {
+		return config{}, fmt.Errorf("ALLOW_NO_AUTH: %w", err)
+	}
+	allowPrivateIPs, err := boolEnv("ALLOW_PRIVATE_IPS", false)
+	if err != nil {
+		return config{}, fmt.Errorf("ALLOW_PRIVATE_IPS: %w", err)
+	}
+	acmeStaging, err := boolEnv("ACME_STAGING", false)
+	if err != nil {
+		return config{}, fmt.Errorf("ACME_STAGING: %w", err)
+	}
+	logSource, err := boolEnv("LOG_SOURCE", false)
+	if err != nil {
+		return config{}, fmt.Errorf("LOG_SOURCE: %w", err)
+	}
 	dialTimeout, err := durationEnv("UPSTREAM_DIAL_TIMEOUT", 10*time.Second)
 	if err != nil {
 		return config{}, fmt.Errorf("UPSTREAM_DIAL_TIMEOUT: %w", err)
@@ -1184,13 +1277,13 @@ func loadConfig() (config, error) {
 	}
 
 	return config{
-		ProxyDomains:         os.Getenv("PROXY_DOMAINS"),
+		Domains:              domains,
 		ProxyUser:            os.Getenv("PROXY_USER"),
 		ProxyPass:            os.Getenv("PROXY_PASS"),
-		AllowNoAuth:          boolEnv("ALLOW_NO_AUTH", false),
-		AllowPrivateIPs:      boolEnv("ALLOW_PRIVATE_IPS", false),
+		AllowNoAuth:          allowNoAuth,
+		AllowPrivateIPs:      allowPrivateIPs,
 		AcmeEmail:            strings.TrimSpace(os.Getenv("ACME_EMAIL")),
-		AcmeStaging:          boolEnv("ACME_STAGING", false),
+		AcmeStaging:          acmeStaging,
 		CertCacheDir:         strEnv("CERT_CACHE_DIR", "./cert-cache"),
 		ListenHTTP:           strEnv("LISTEN_HTTP", ":80"),
 		ListenHTTPS:          strEnv("LISTEN_HTTPS", ":443"),
@@ -1199,13 +1292,22 @@ func loadConfig() (config, error) {
 		MaxConcurrentTunnels: maxTunnels,
 		LogLevel:             strEnv("LOG_LEVEL", "info"),
 		LogFormat:            strEnv("LOG_FORMAT", "text"),
-		LogSource:            boolEnv("LOG_SOURCE", false),
+		LogSource:            logSource,
 	}, nil
 }
 
 func (c config) validate() error {
-	if len(splitAndTrim(c.ProxyDomains)) == 0 {
+	if len(c.Domains) == 0 {
 		return errors.New("PROXY_DOMAINS is required (e.g. proxy.yourdomain.com)")
+	}
+	for _, d := range c.Domains {
+		h := stripHost(d)
+		if h == "" || strings.ContainsAny(h, " \t/") {
+			return fmt.Errorf("invalid PROXY_DOMAINS entry %q", d)
+		}
+	}
+	if strings.Contains(c.ProxyUser, ":") {
+		return errors.New("PROXY_USER must not contain ':'")
 	}
 	if (c.ProxyUser == "" && c.ProxyPass != "") || (c.ProxyUser != "" && c.ProxyPass == "") {
 		return errors.New("PROXY_USER and PROXY_PASS must be both set or both empty")
@@ -1225,13 +1327,30 @@ func (c config) validate() error {
 	return nil
 }
 
-func splitAndTrim(s string) (out []string) {
-	for p := range strings.SplitSeq(s, ",") {
-		if p = strings.TrimSpace(p); p != "" {
-			out = append(out, p)
+func parseDomains(raw string) ([]string, error) {
+	var (
+		out  []string
+		seen map[string]struct{}
+	)
+	for p := range strings.SplitSeq(raw, ",") {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
 		}
+		h := strings.ToLower(stripHost(p))
+		if h == "" || strings.ContainsAny(h, " \t/") {
+			return nil, fmt.Errorf("invalid PROXY_DOMAINS entry %q", p)
+		}
+		if seen == nil {
+			seen = make(map[string]struct{})
+		}
+		if _, dup := seen[h]; dup {
+			continue
+		}
+		seen[h] = struct{}{}
+		out = append(out, h)
 	}
-	return out
+	return out, nil
 }
 
 func strEnv(k, def string) string {
@@ -1241,12 +1360,19 @@ func strEnv(k, def string) string {
 	return def
 }
 
-func boolEnv(k string, def bool) bool {
+func boolEnv(k string, def bool) (bool, error) {
 	v := strings.TrimSpace(strings.ToLower(os.Getenv(k)))
 	if v == "" {
-		return def
+		return def, nil
 	}
-	return v == "1" || v == "true" || v == "yes" || v == "on"
+	switch v {
+	case "1", "true", "yes", "on":
+		return true, nil
+	case "0", "false", "no", "off":
+		return false, nil
+	default:
+		return false, fmt.Errorf("invalid boolean %q (expected true|false|1|0|yes|no|on|off)", v)
+	}
 }
 
 func durationEnv(k string, def time.Duration) (time.Duration, error) {

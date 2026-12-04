@@ -34,7 +34,7 @@ docker-build:
 	docker build --build-arg VERSION=$(VERSION) --build-arg COMMIT=$(COMMIT) --build-arg BUILD_TIME=$(BUILD_TIME) -t $(DOCKER_IMAGE) .
 
 docker-up:
-	VERSION=$(VERSION) docker compose up -d --build
+	VERSION=$(VERSION) COMMIT=$(COMMIT) BUILD_TIME=$(BUILD_TIME) docker compose up -d --build
 
 docker-down:
 	docker compose down
@@ -43,7 +43,6 @@ service-install:
 	id -u represents3 >/dev/null 2>&1 || sudo useradd --system --no-create-home --shell /usr/sbin/nologin represents3
 	sudo install -m 0755 $(BINARY) /usr/local/bin/$(BINARY)
 	sudo install -d -m 0750 -o root -g represents3 /etc/represents3
-	sudo install -d -m 0700 -o represents3 -g represents3 /var/lib/represents3
 	@if [ ! -f /etc/represents3/env ]; then \
 		sudo install -m 0640 -o root -g represents3 .env.example /etc/represents3/env; \
 		echo "Created /etc/represents3/env from .env.example (please edit before starting)"; \

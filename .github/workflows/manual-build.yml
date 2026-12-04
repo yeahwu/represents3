@@ -1,9 +1,14 @@
-name: Multi-Arch Build & Release
+name: CI & Multi-Arch Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*"
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
     inputs:
       build_mode:
@@ -15,9 +20,9 @@ on:
         required: true
         default: all
       go_version:
-        description: Go version (for example 1.27.x)
-        required: true
-        default: "1.27.x"
+        description: Optional Go version override (leave empty to use go.mod)
+        required: false
+        default: ""
       app_version:
         description: Application version (leave empty to derive from tag/git)
         required: false
@@ -55,27 +60,52 @@ on:
         required: true
         default: "7"
 
+permissions:
+  contents: read
+
 jobs:
-  prepare:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ inputs.go_version }}
+          go-version-file: ${{ inputs.go_version == '' && 'go.mod' || '' }}
+          cache: true
+
+      - name: Vet and Test
+        run: |
+          go vet ./...
+          go test -race -v ./...
+
+  build:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' }}
+    needs: test
     runs-on: ubuntu-latest
     outputs:
-      go_version: ${{ steps.meta.outputs.go_version }}
-      app_version: ${{ steps.meta.outputs.app_version }}
-      release_tag: ${{ steps.meta.outputs.release_tag }}
-      commit: ${{ steps.meta.outputs.commit }}
-      build_time: ${{ steps.meta.outputs.build_time }}
-      matrix: ${{ steps.meta.outputs.matrix }}
+      app_version: ${{ steps.build.outputs.app_version }}
+      release_tag: ${{ steps.build.outputs.release_tag }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Resolve build metadata and matrix
-        id: meta
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ inputs.go_version }}
+          go-version-file: ${{ inputs.go_version == '' && 'go.mod' || '' }}
+          cache: true
+
+      - name: Cross-compile binaries
+        id: build
         env:
           INPUT_MODE: ${{ inputs.build_mode }}
-          INPUT_GO_VERSION: ${{ inputs.go_version }}
           INPUT_APP_VERSION: ${{ inputs.app_version }}
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
           INPUT_OS: ${{ inputs.target_os }}
@@ -85,7 +115,6 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           SHA: ${{ github.sha }}
         run: |
-          GO_VER="${INPUT_GO_VERSION:-1.27.x}"
           COMMIT="${SHA::7}"
           BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
@@ -107,119 +136,62 @@ jobs:
             if [ "$INPUT_ARCH" = "arm" ]; then
               GOARM_VAL="${INPUT_ARM:-7}"
             fi
-            MATRIX=$(jq -cn --arg os "$INPUT_OS" --arg arch "$INPUT_ARCH" --arg arm "$GOARM_VAL" \
-              '[{"goos":$os,"goarch":$arch,"goarm":$arm}]')
+            TARGETS="${INPUT_OS}/${INPUT_ARCH}/${GOARM_VAL}"
           else
-            MATRIX='[{"goos":"linux","goarch":"amd64","goarm":""},{"goos":"linux","goarch":"arm64","goarm":""},{"goos":"linux","goarch":"arm","goarm":"7"},{"goos":"linux","goarch":"arm","goarm":"6"},{"goos":"linux","goarch":"386","goarm":""},{"goos":"darwin","goarch":"amd64","goarm":""},{"goos":"darwin","goarch":"arm64","goarm":""},{"goos":"windows","goarch":"amd64","goarm":""},{"goos":"windows","goarch":"arm64","goarm":""}]'
+            TARGETS="linux/amd64/ linux/arm64/ linux/arm/7 linux/arm/6 linux/386/ darwin/amd64/ darwin/arm64/ windows/amd64/ windows/arm64/"
           fi
+
+          mkdir -p dist
+          LDFLAGS="-s -w -X 'main.version=${APP_VER}' -X 'main.commit=${COMMIT}' -X 'main.buildTime=${BUILD_TIME}'"
+
+          for spec in $TARGETS; do
+            IFS=/ read -r GOOS GOARCH GOARM <<< "$spec"
+            EXT=""
+            if [ "$GOOS" = "windows" ]; then
+              EXT=".exe"
+            fi
+            ARCH_SUFFIX="$GOARCH"
+            if [ "$GOARCH" = "arm" ]; then
+              ARCH_SUFFIX="armv${GOARM}"
+            fi
+            OUT="dist/represents3-${APP_VER}-${GOOS}-${ARCH_SUFFIX}${EXT}"
+            CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" GOARM="$GOARM" \
+              go build -trimpath -ldflags="${LDFLAGS}" -o "$OUT" .
+            ls -lh "$OUT"
+          done
+
+          (cd dist && sha256sum represents3-* > SHA256SUMS.txt && cat SHA256SUMS.txt)
 
           {
-            echo "go_version=${GO_VER}"
             echo "app_version=${APP_VER}"
             echo "release_tag=${REL_TAG}"
-            echo "commit=${COMMIT}"
-            echo "build_time=${BUILD_TIME}"
-            echo "matrix=${MATRIX}"
           } >> "$GITHUB_OUTPUT"
 
-  test:
-    needs: prepare
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: ${{ needs.prepare.outputs.go_version }}
-          cache: true
-
-      - name: Vet and Test
-        run: |
-          go vet ./...
-          go test -race -v ./...
-
-  build:
-    needs:
-      - prepare
-      - test
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJson(needs.prepare.outputs.matrix) }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: ${{ needs.prepare.outputs.go_version }}
-          cache: true
-
-      - name: Build binary
-        id: build
-        env:
-          CGO_ENABLED: "0"
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
-          GOARM: ${{ matrix.goarm }}
-          APP_VERSION: ${{ needs.prepare.outputs.app_version }}
-          COMMIT: ${{ needs.prepare.outputs.commit }}
-          BUILD_TIME: ${{ needs.prepare.outputs.build_time }}
-        run: |
-          mkdir -p dist
-          EXT=""
-          if [ "$GOOS" = "windows" ]; then
-            EXT=".exe"
-          fi
-
-          ARCH_SUFFIX="$GOARCH"
-          if [ "$GOARCH" = "arm" ]; then
-            ARCH_SUFFIX="armv${GOARM}"
-          fi
-
-          OUT="dist/represents3-${APP_VERSION}-${GOOS}-${ARCH_SUFFIX}${EXT}"
-          LDFLAGS="-s -w -X 'main.version=${APP_VERSION}' -X 'main.commit=${COMMIT}' -X 'main.buildTime=${BUILD_TIME}'"
-          go build -trimpath -ldflags="${LDFLAGS}" -o "$OUT" .
-          ls -lh "$OUT"
-          echo "artifact_suffix=${GOOS}-${ARCH_SUFFIX}" >> "$GITHUB_OUTPUT"
-
-      - name: Upload build artifact
+      - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: represents3-${{ needs.prepare.outputs.app_version }}-${{ steps.build.outputs.artifact_suffix }}
-          path: dist/represents3-*
+          name: represents3-${{ steps.build.outputs.app_version }}
+          path: dist/*
           if-no-files-found: error
 
   release:
-    if: ${{ needs.prepare.outputs.release_tag != '' }}
-    needs:
-      - prepare
-      - build
+    if: ${{ needs.build.outputs.release_tag != '' }}
+    needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Download all artifacts
+      - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
+          name: represents3-${{ needs.build.outputs.app_version }}
           path: release-assets
-          merge-multiple: true
-
-      - name: Generate SHA256SUMS.txt
-        working-directory: release-assets
-        run: |
-          sha256sum represents3-* > SHA256SUMS.txt
-          cat SHA256SUMS.txt
 
       - name: Ensure GitHub Release and upload assets
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
           RUN_NUMBER: ${{ github.run_number }}
         working-directory: release-assets
         run: |
