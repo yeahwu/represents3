@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -25,7 +26,17 @@ func basicAuthHeader(user, pass string) string {
 	return "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+pass))
 }
 
-func startTestProxy(t *testing.T, allowPrivate bool) (*proxyServer, *httptest.Server) {
+type testProxyOption func(*config, *http.Server)
+
+func withConfig(fn func(*config)) testProxyOption {
+	return func(cfg *config, _ *http.Server) { fn(cfg) }
+}
+
+func withServerHTTP2(h2 *http.HTTP2Config) testProxyOption {
+	return func(_ *config, srv *http.Server) { srv.HTTP2 = h2 }
+}
+
+func startTestProxy(t *testing.T, allowPrivate bool, opts ...testProxyOption) (*proxyServer, *httptest.Server) {
 	t.Helper()
 	cfg := config{
 		Domains:              []string{"proxy.test.local"},
@@ -36,11 +47,15 @@ func startTestProxy(t *testing.T, allowPrivate bool) (*proxyServer, *httptest.Se
 		TunnelIdleTimeout:    30 * time.Second,
 		MaxConcurrentTunnels: 64,
 	}
-	ps := newProxyServer(cfg, nil)
-
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(ps.handle))
+	srv := httptest.NewUnstartedServer(nil)
 	srv.EnableHTTP2 = true
 	srv.Config.HTTP2 = &http.HTTP2Config{MaxConcurrentStreams: 64}
+	for _, opt := range opts {
+		opt(&cfg, srv.Config)
+	}
+
+	ps := newProxyServer(cfg, nil)
+	srv.Config.Handler = http.HandlerFunc(ps.handle)
 	srv.StartTLS()
 	t.Cleanup(func() {
 		srv.Close()
@@ -50,13 +65,48 @@ func startTestProxy(t *testing.T, allowPrivate bool) (*proxyServer, *httptest.Se
 	return ps, srv
 }
 
-func dialH2ClientConn(t *testing.T, addr string) *http.ClientConn {
+func startTCPListener(t *testing.T, handler func(net.Conn)) net.Listener {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				handler(c)
+			}(c)
+		}
+	}()
+	return ln
+}
+
+func startFloodUpstream(t *testing.T, chunkSize int) net.Listener {
+	t.Helper()
+	buf := make([]byte, chunkSize)
+	return startTCPListener(t, func(c net.Conn) {
+		for {
+			if _, err := c.Write(buf); err != nil {
+				return
+			}
+		}
+	})
+}
+
+func dialH2ClientConn(t *testing.T, addr string, h2Cfg *http.HTTP2Config) *http.ClientConn {
 	t.Helper()
 	var protos http.Protocols
 	protos.SetHTTP2(true)
 	tr := &http.Transport{
 		Protocols:       &protos,
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		HTTP2:           h2Cfg,
 	}
 	cc, err := tr.NewClientConn(context.Background(), "https", addr)
 	if err != nil {
@@ -137,7 +187,7 @@ func TestConnectHTTP2Tunnel(t *testing.T) {
 	defer upstream.Close()
 
 	_, proxySrv := startTestProxy(t, true)
-	h2Conn := dialH2ClientConn(t, proxySrv.Listener.Addr().String())
+	h2Conn := dialH2ClientConn(t, proxySrv.Listener.Addr().String(), nil)
 
 	upstreamURL, _ := url.Parse(upstream.URL)
 	pr, pw := io.Pipe()
@@ -187,9 +237,9 @@ func TestConnectHTTP2Tunnel(t *testing.T) {
 }
 
 func TestHTTPForwardingAndSecurity(t *testing.T) {
-	var seenProxyAuth string
+	var seenProxyAuth atomic.Value
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		seenProxyAuth = r.Header.Get("Proxy-Authorization")
+		seenProxyAuth.Store(r.Header.Get("Proxy-Authorization"))
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("plain-http-ok"))
 	}))
@@ -199,15 +249,17 @@ func TestHTTPForwardingAndSecurity(t *testing.T) {
 	client := proxySrv.Client()
 
 	t.Run("direct origin scan returns 404 instead of 407", func(t *testing.T) {
-		req, _ := http.NewRequest(http.MethodGet, proxySrv.URL+"/", nil)
-		req.Host = "proxy.test.local"
-		resp, err := client.Do(req)
-		if err != nil {
-			t.Fatalf("origin request failed: %v", err)
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusNotFound {
-			t.Fatalf("expected 404 camouflage for direct origin request, got %d", resp.StatusCode)
+		for _, host := range []string{"proxy.test.local", ":443"} {
+			req, _ := http.NewRequest(http.MethodGet, proxySrv.URL+"/", nil)
+			req.Host = host
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("origin request (%s) failed: %v", host, err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusNotFound {
+				t.Fatalf("expected 404 camouflage for direct origin request (%s), got %d", host, resp.StatusCode)
+			}
 		}
 	})
 
@@ -225,23 +277,43 @@ func TestHTTPForwardingAndSecurity(t *testing.T) {
 		}
 	})
 
-	t.Run("CONNECT to self host is blocked with 400", func(t *testing.T) {
-		for _, selfTarget := range []string{"proxy.test.local:443", "PROXY.TEST.LOCAL.:443"} {
-			req, _ := http.NewRequest(http.MethodConnect, proxySrv.URL, http.NoBody)
-			req.Host = selfTarget
+	t.Run("CONNECT to self host or malformed host returns 400 even when tunnelSem is full", func(t *testing.T) {
+		_, fullProxy := startTestProxy(t, true, withConfig(func(c *config) {
+			c.MaxConcurrentTunnels = 1
+		}))
+		ln := startTCPListener(t, func(c net.Conn) { _, _ = io.Copy(io.Discard, c) })
+		cc := dialH2ClientConn(t, fullProxy.Listener.Addr().String(), nil)
+		pr, pw := io.Pipe()
+		defer pw.Close()
+
+		holdResp, err := cc.RoundTrip(&http.Request{
+			Method: http.MethodConnect,
+			URL:    &url.URL{Scheme: "https", Host: ln.Addr().String()},
+			Host:   ln.Addr().String(),
+			Header: http.Header{"Proxy-Authorization": []string{basicAuthHeader("alice", "s3cr#tPass")}},
+			Body:   pr,
+		})
+		if err != nil || holdResp.StatusCode != http.StatusOK {
+			t.Fatalf("hold tunnel failed: err=%v resp=%v", err, holdResp)
+		}
+		defer holdResp.Body.Close()
+
+		for _, badTarget := range []string{"proxy.test.local:443", "PROXY.TEST.LOCAL.:443", "example.com:99999"} {
+			req, _ := http.NewRequest(http.MethodConnect, fullProxy.URL, http.NoBody)
+			req.Host = badTarget
 			req.Header.Set("Proxy-Authorization", basicAuthHeader("alice", "s3cr#tPass"))
-			resp, err := client.Do(req)
+			resp, err := fullProxy.Client().Do(req)
 			if err != nil {
-				t.Fatalf("CONNECT self-loop check (%s) failed: %v", selfTarget, err)
+				t.Fatalf("CONNECT check (%s) failed: %v", badTarget, err)
 			}
 			resp.Body.Close()
 			if resp.StatusCode != http.StatusBadRequest {
-				t.Fatalf("expected 400 for self-loop CONNECT (%s), got %d", selfTarget, resp.StatusCode)
+				t.Fatalf("expected 400 for invalid/loop CONNECT (%s) before tunnelSem, got %d", badTarget, resp.StatusCode)
 			}
 		}
 	})
 
-	t.Run("HTTP/2 plain HTTP forwarding strips Proxy-Authorization", func(t *testing.T) {
+	t.Run("HTTP/2 plain HTTP forwarding strips Proxy-Authorization and rejects bad port", func(t *testing.T) {
 		upstreamURL, _ := url.Parse(upstream.URL)
 		req, _ := http.NewRequest(http.MethodGet, proxySrv.URL+"/hello", nil)
 		req.Host = upstreamURL.Host
@@ -256,8 +328,20 @@ func TestHTTPForwardingAndSecurity(t *testing.T) {
 		if resp.StatusCode != http.StatusOK || string(body) != "plain-http-ok" {
 			t.Fatalf("unexpected response: status=%d body=%q", resp.StatusCode, string(body))
 		}
-		if seenProxyAuth != "" {
-			t.Fatalf("Proxy-Authorization leaked to upstream: %q", seenProxyAuth)
+		if got, _ := seenProxyAuth.Load().(string); got != "" {
+			t.Fatalf("Proxy-Authorization leaked to upstream: %q", got)
+		}
+
+		badPortReq, _ := http.NewRequest(http.MethodGet, proxySrv.URL+"/hello", nil)
+		badPortReq.Host = "example.com:99999"
+		badPortReq.Header.Set("Proxy-Authorization", basicAuthHeader("alice", "s3cr#tPass"))
+		badResp, err := client.Do(badPortReq)
+		if err != nil {
+			t.Fatalf("bad port request failed: %v", err)
+		}
+		badResp.Body.Close()
+		if badResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 for invalid H2 Host port, got %d", badResp.StatusCode)
 		}
 	})
 }
@@ -266,6 +350,9 @@ func TestSSRFProtection(t *testing.T) {
 	blocked := []string{
 		"127.0.0.1",
 		"::1",
+		"::",
+		"::127.0.0.1",
+		"::169.254.169.254",
 		"::ffff:127.0.0.1",
 		"0.0.0.0",
 		"0.0.0.1",
@@ -274,12 +361,24 @@ func TestSSRFProtection(t *testing.T) {
 		"192.168.1.1",
 		"169.254.169.254",
 		"100.64.1.1",
+		"192.88.99.1",
 		"198.18.0.1",
 		"255.255.255.255",
 		"64:ff9b::7f00:1",
+		"100::1",
 		"2001::1",
+		"2001:2::1",
+		"2001:10::1",
+		"2001:20::1",
+		"2001:db8::1",
 		"2002:7f00:1::",
+		"3fff::1",
+		"5f00::1",
+		"fc00::1",
+		"fd12:3456::1",
+		"fe80::1",
 		"fec0::1",
+		"ff02::1",
 		"::ffff:0:127.0.0.1",
 	}
 	for _, raw := range blocked {
@@ -289,7 +388,13 @@ func TestSSRFProtection(t *testing.T) {
 		}
 	}
 
-	allowed := []string{"1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"}
+	allowed := []string{
+		"1.1.1.1",
+		"8.8.8.8",
+		"2606:4700:4700::1111",
+		"2001:4860:4860::8888",
+		"2001:1::1",
+	}
 	for _, raw := range allowed {
 		ip := netip.MustParseAddr(raw)
 		if isBlockedTargetIP(ip) {
@@ -339,13 +444,11 @@ func TestAuthRateLimiter(t *testing.T) {
 		t.Fatal("expected block to expire after penalty window")
 	}
 
-	// After penalty expires, failure counter should be reset rather than re-blocking on 1 failure.
 	afterPenalty := now.Add(authBlockPenalty + time.Second)
 	if lim.recordFailure(ip, afterPenalty) {
 		t.Fatal("expected first failure after penalty expiry not to immediately re-block")
 	}
 
-	// IPv6 /64 rotation should aggregate into the same bucket.
 	for i := 1; i < authMaxFailures; i++ {
 		addr := fmt.Sprintf("[2001:db8:abcd:1234::%x]:40000", i)
 		if lim.recordFailure(addr, now) {
@@ -358,6 +461,27 @@ func TestAuthRateLimiter(t *testing.T) {
 	if !lim.isBlocked("[2001:db8:abcd:1234::9999]:50000", now.Add(30*time.Second)) {
 		t.Fatal("expected rotated IPv6 in same /64 to be blocked")
 	}
+
+	t.Run("single-attempt IP flood cannot evict active bans", func(t *testing.T) {
+		guard := newAuthLimiter()
+		bannedIP := "198.51.100.42:12345"
+		for i := 0; i < authMaxFailures; i++ {
+			guard.recordFailure(bannedIP, now)
+		}
+		if !guard.isBlocked(bannedIP, now.Add(10*time.Second)) {
+			t.Fatal("precondition: bannedIP must be blocked")
+		}
+
+		// Flood 3x total table capacity with 1-failure distinct /64 subnets.
+		for i := 0; i < authMaxEntries*3; i++ {
+			floodAddr := fmt.Sprintf("[2001:db8:feed:%x::1]:50000", i)
+			guard.recordFailure(floodAddr, now.Add(5*time.Second))
+		}
+
+		if !guard.isBlocked(bannedIP, now.Add(20*time.Second)) {
+			t.Fatal("active ban was evicted by unblocked IP flood")
+		}
+	})
 }
 
 func TestNormalizeConnectTarget(t *testing.T) {
@@ -377,12 +501,15 @@ func TestNormalizeConnectTarget(t *testing.T) {
 	}
 	invalid := []string{
 		"",
+		":443",
 		"bad:host:port",
 		"example.com:0",
 		"example.com:65536",
 		"example.com:99999",
 		"example.com:abc",
 		"example.com:+443",
+		"user@example.com:443",
+		"example.com/path",
 		"[example.com]",
 		"[127.0.0.1]",
 		"[[2001:db8::1]]",
@@ -524,31 +651,168 @@ func TestConfigStrictValidation(t *testing.T) {
 		}
 	})
 
-	t.Run("parseDomains normalizes and rejects invalid entries", func(t *testing.T) {
-		got, err := parseDomains("Proxy.Example.Com., proxy.example.com, sub.example.com")
+	t.Run("parseDomains normalizes and rejects URLs or malformed entries", func(t *testing.T) {
+		got, err := parseDomains("Proxy.Example.Com., proxy.example.com:443, sub.example.com")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		if len(got) != 2 || got[0] != "proxy.example.com" || got[1] != "sub.example.com" {
 			t.Fatalf("unexpected normalized domains: %v", got)
 		}
-		if _, err := parseDomains(":443"); err == nil {
-			t.Fatal("expected error for port-only domain")
+		for _, bad := range []string{
+			":443",
+			"https://proxy.example.com",
+			"http://proxy.example.com:8443",
+			"proxy.example.com/path",
+			"user@proxy.example.com",
+			"proxy.example.com:99999",
+		} {
+			if parsed, err := parseDomains(bad); err == nil {
+				t.Fatalf("expected error for %q, got %v", bad, parsed)
+			}
 		}
 	})
 
-	t.Run("validate rejects colon in PROXY_USER", func(t *testing.T) {
-		cfg := config{
+	t.Run("validate rejects colon in PROXY_USER and reserved ACME_EMAIL", func(t *testing.T) {
+		base := config{
 			Domains:              []string{"proxy.yourdomain.com"},
-			ProxyUser:            "bad:user",
+			ProxyUser:            "alice",
 			ProxyPass:            "pass",
 			UpstreamDialTimeout:  5 * time.Second,
 			MaxConcurrentTunnels: 10,
 		}
-		if err := cfg.validate(); err == nil {
+
+		badUser := base
+		badUser.ProxyUser = "bad:user"
+		if err := badUser.validate(); err == nil {
 			t.Fatal("expected error for colon in PROXY_USER")
 		}
+
+		for _, email := range []string{"admin@example.com", "ops@sub.example.org", "not-an-email", "a @b.com"} {
+			badEmail := base
+			badEmail.AcmeEmail = email
+			if err := badEmail.validate(); err == nil {
+				t.Fatalf("expected error for invalid ACME_EMAIL %q", email)
+			}
+		}
+
+		goodEmail := base
+		goodEmail.AcmeEmail = "ops@yourdomain.com"
+		if err := goodEmail.validate(); err != nil {
+			t.Fatalf("expected valid ACME_EMAIL, got %v", err)
+		}
 	})
+
+	t.Run("ensureWritableDir verifies directory creation and write permissions", func(t *testing.T) {
+		writable := filepath.Join(t.TempDir(), "nested", "cert-cache")
+		if err := ensureWritableDir(writable); err != nil {
+			t.Fatalf("expected writable dir to succeed, got %v", err)
+		}
+		if err := ensureWritableDir(""); err == nil {
+			t.Fatal("expected empty dir to fail")
+		}
+		if os.Geteuid() != 0 {
+			roDir := filepath.Join(t.TempDir(), "readonly")
+			if err := os.MkdirAll(roDir, 0o500); err != nil {
+				t.Fatalf("mkdir readonly: %v", err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(roDir, 0o700) })
+			if err := ensureWritableDir(roDir); err == nil {
+				t.Fatal("expected read-only CERT_CACHE_DIR to fail")
+			}
+		}
+	})
+}
+
+func TestTransportAndDialerDefaults(t *testing.T) {
+	ps := newProxyServer(config{
+		Domains:              []string{"proxy.test.local"},
+		AllowNoAuth:          true,
+		UpstreamDialTimeout:  5 * time.Second,
+		MaxConcurrentTunnels: 16,
+	}, nil)
+	defer ps.transport.CloseIdleConnections()
+
+	if !ps.dialer.MultipathTCP() {
+		t.Fatal("expected outbound dialer MultipathTCP to be enabled")
+	}
+	if ps.transport.HTTP2 == nil {
+		t.Fatal("expected client HTTP2 config to be initialized")
+	}
+	if ps.transport.HTTP2.MaxReceiveBufferPerConnection != 0 {
+		t.Fatalf("expected client HTTP2 MaxReceiveBufferPerConnection=0 (use Go 1 GiB default), got %d",
+			ps.transport.HTTP2.MaxReceiveBufferPerConnection)
+	}
+	if srvH2 := newHTTP2Config(true); srvH2.MaxReceiveBufferPerConnection != h2ConnRecvWindow {
+		t.Fatalf("expected server HTTP2 MaxReceiveBufferPerConnection=%d, got %d",
+			h2ConnRecvWindow, srvH2.MaxReceiveBufferPerConnection)
+	}
+}
+
+func TestDNSCacheSingleflightAndFailoverInvalidation(t *testing.T) {
+	ln1 := startTCPListener(t, func(c net.Conn) { _, _ = c.Write([]byte("ok-1")) })
+	port1 := ln1.Addr().(*net.TCPAddr).Port
+
+	var lookups atomic.Int32
+	ps := newProxyServer(config{
+		Domains:              []string{"proxy.test.local"},
+		AllowNoAuth:          true,
+		AllowPrivateIPs:      true,
+		UpstreamDialTimeout:  2 * time.Second,
+		MaxConcurrentTunnels: 32,
+	}, nil)
+	ps.dns = newDNSCache(func(ctx context.Context, host string) ([]netip.Addr, error) {
+		time.Sleep(15 * time.Millisecond) // widen window to verify singleflight coalescing
+		lookups.Add(1)
+		return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+	})
+	defer ps.transport.CloseIdleConnections()
+
+	target := fmt.Sprintf("upstream.example.test:%d", port1)
+	var wg sync.WaitGroup
+	errs := make(chan error, 16)
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c, err := ps.dialUpstream(context.Background(), "tcp", target)
+			if err != nil {
+				errs <- err
+				return
+			}
+			data, _ := io.ReadAll(c)
+			_ = c.Close()
+			if string(data) != "ok-1" {
+				errs <- fmt.Errorf("unexpected payload %q", string(data))
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent dialUpstream failed: %v", err)
+	}
+
+	if got := lookups.Load(); got != 1 {
+		t.Fatalf("expected singleflight+cache to issue 1 A lookup across 16 concurrent dials, got %d", got)
+	}
+
+	// Subsequent dial hits memory cache without another DNS query.
+	c, err := ps.dialUpstream(context.Background(), "tcp", target)
+	if err != nil {
+		t.Fatalf("cached dial failed: %v", err)
+	}
+	_ = c.Close()
+	if got := lookups.Load(); got != 1 {
+		t.Fatalf("expected cached dial to issue 0 extra lookups, got %d", got)
+	}
+
+	// Simulate upstream failure on cached port/IP: closing ln1 triggers cache invalidation & re-lookup.
+	_ = ln1.Close()
+	_, _ = ps.dialUpstream(context.Background(), "tcp", target)
+	if got := lookups.Load(); got < 2 {
+		t.Fatalf("expected failed cached connect to invalidate cache and re-lookup, got %d lookups", got)
+	}
 }
 
 func TestMissingAuthHeaderDoesNotTriggerRateLimit(t *testing.T) {
@@ -638,37 +902,10 @@ func TestHTTP2ForwardingPreservesEscapedPath(t *testing.T) {
 	}
 }
 
-func startFloodUpstream(t *testing.T, chunkSize int) net.Listener {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen flood upstream: %v", err)
-	}
-	t.Cleanup(func() { _ = ln.Close() })
-	go func() {
-		buf := make([]byte, chunkSize)
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				for {
-					if _, err := c.Write(buf); err != nil {
-						return
-					}
-				}
-			}(c)
-		}
-	}()
-	return ln
-}
-
 func TestShutdownUnblocksStalledH2Tunnel(t *testing.T) {
 	ln := startFloodUpstream(t, 64*1024)
 	ps, proxySrv := startTestProxy(t, true)
-	cc := dialH2ClientConn(t, proxySrv.Listener.Addr().String())
+	cc := dialH2ClientConn(t, proxySrv.Listener.Addr().String(), nil)
 
 	pr, pw := io.Pipe()
 	defer pw.Close()
@@ -714,48 +951,22 @@ func TestTunnelWriteIdleTimeout(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ln := startFloodUpstream(t, tc.chunkSize)
-
-			cfg := config{
-				Domains:              []string{"proxy.test.local"},
-				ProxyUser:            "alice",
-				ProxyPass:            "s3cr#tPass",
-				AllowPrivateIPs:      true,
-				UpstreamDialTimeout:  5 * time.Second,
-				TunnelIdleTimeout:    200 * time.Millisecond,
-				MaxConcurrentTunnels: 1,
-			}
-			ps := newProxyServer(cfg, nil)
-			srv := httptest.NewUnstartedServer(http.HandlerFunc(ps.handle))
-			srv.EnableHTTP2 = true
-			srv.Config.HTTP2 = &http.HTTP2Config{
+			smallWin := &http.HTTP2Config{
 				MaxConcurrentStreams:          16,
 				MaxReceiveBufferPerConnection: 64 * 1024,
 				MaxReceiveBufferPerStream:     64 * 1024,
 			}
-			srv.StartTLS()
-			defer func() {
-				srv.Close()
-				ps.closeActiveTunnels()
-			}()
-
-			var protos http.Protocols
-			protos.SetHTTP2(true)
-			tr := &http.Transport{
-				Protocols:       &protos,
-				TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-				HTTP2: &http.HTTP2Config{
-					MaxReceiveBufferPerConnection: 64 * 1024,
-					MaxReceiveBufferPerStream:     64 * 1024,
-				},
-			}
-			cc, err := tr.NewClientConn(context.Background(), "https", srv.Listener.Addr().String())
-			if err != nil {
-				t.Fatalf("new h2 client conn: %v", err)
-			}
-			defer func() {
-				_ = cc.Close()
-				tr.CloseIdleConnections()
-			}()
+			ps, srv := startTestProxy(t, true,
+				withConfig(func(c *config) {
+					c.TunnelIdleTimeout = 200 * time.Millisecond
+					c.MaxConcurrentTunnels = 1
+				}),
+				withServerHTTP2(smallWin),
+			)
+			cc := dialH2ClientConn(t, srv.Listener.Addr().String(), &http.HTTP2Config{
+				MaxReceiveBufferPerConnection: 64 * 1024,
+				MaxReceiveBufferPerStream:     64 * 1024,
+			})
 
 			pr, pw := io.Pipe()
 			defer pw.Close()
@@ -829,23 +1040,12 @@ func TestConcurrentConnectDuringShutdownRace(t *testing.T) {
 }
 
 func TestConnectHTTP2DownlinkEOFReturnsImmediately(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	defer ln.Close()
-
-	go func() {
-		c, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		defer c.Close()
+	ln := startTCPListener(t, func(c net.Conn) {
 		_, _ = c.Write([]byte("eof-delimited-payload"))
-	}()
+	})
 
 	_, proxySrv := startTestProxy(t, true)
-	cc := dialH2ClientConn(t, proxySrv.Listener.Addr().String())
+	cc := dialH2ClientConn(t, proxySrv.Listener.Addr().String(), nil)
 
 	pr, pw := io.Pipe()
 	defer pw.Close()
@@ -876,9 +1076,9 @@ func TestConnectHTTP2DownlinkEOFReturnsImmediately(t *testing.T) {
 }
 
 func TestHTTP1PlainProxyAndSchemeValidation(t *testing.T) {
-	var seenProxyAuth string
+	var seenProxyAuth atomic.Value
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		seenProxyAuth = r.Header.Get("Proxy-Authorization")
+		seenProxyAuth.Store(r.Header.Get("Proxy-Authorization"))
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("h1-plain-ok"))
 	}))
@@ -911,11 +1111,10 @@ func TestHTTP1PlainProxyAndSchemeValidation(t *testing.T) {
 	if err != nil || resp.StatusCode != http.StatusOK || string(body) != "h1-plain-ok" {
 		t.Fatalf("unexpected response: status=%d body=%q err=%v", resp.StatusCode, string(body), err)
 	}
-	if seenProxyAuth != "" {
-		t.Fatalf("Proxy-Authorization leaked to upstream: %q", seenProxyAuth)
+	if got, _ := seenProxyAuth.Load().(string); got != "" {
+		t.Fatalf("Proxy-Authorization leaked to upstream: %q", got)
 	}
 
-	// Verify unsupported scheme and self-loop on absolute-URI HTTP/1.1 requests return 400.
 	rawConn, err := tls.Dial("tcp", proxySrv.Listener.Addr().String(), &tls.Config{
 		InsecureSkipVerify: true,
 		NextProtos:         []string{"http/1.1"},
@@ -926,7 +1125,14 @@ func TestHTTP1PlainProxyAndSchemeValidation(t *testing.T) {
 	defer rawConn.Close()
 	br := bufio.NewReader(rawConn)
 
-	for _, targetURL := range []string{"ftp://example.com/file", "http://proxy.test.local/loop"} {
+	for _, targetURL := range []string{
+		"ftp://example.com/file",
+		"https://example.com/no-mitm",
+		"http://proxy.test.local/loop",
+		"http://:80/empty-host",
+		"http://user:pass@example.com/userinfo",
+		"http://example.com:99999/bad-port",
+	} {
 		_, err := fmt.Fprintf(rawConn, "GET %s HTTP/1.1\r\nHost: example.com\r\nProxy-Authorization: %s\r\n\r\n",
 			targetURL, basicAuthHeader("alice", "s3cr#tPass"))
 		if err != nil {
@@ -944,44 +1150,121 @@ func TestHTTP1PlainProxyAndSchemeValidation(t *testing.T) {
 	}
 }
 
-func TestMaxConcurrentTunnelsLimit(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	defer ln.Close()
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				_, _ = io.Copy(io.Discard, c)
-			}(c)
+func TestWebSocketUpgradeTunnelLimitsAndShutdown(t *testing.T) {
+	wsUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			http.Error(w, "expected upgrade", http.StatusBadRequest)
+			return
 		}
-	}()
+		conn, bufrw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = bufrw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+		_ = bufrw.Flush()
+		_, _ = io.Copy(conn, bufrw)
+	}))
+	defer wsUpstream.Close()
 
-	cfg := config{
-		Domains:              []string{"proxy.test.local"},
-		ProxyUser:            "alice",
-		ProxyPass:            "s3cr#tPass",
-		AllowPrivateIPs:      true,
-		UpstreamDialTimeout:  5 * time.Second,
-		TunnelIdleTimeout:    5 * time.Second,
-		MaxConcurrentTunnels: 1,
+	ps, proxySrv := startTestProxy(t, true, withConfig(func(c *config) {
+		c.MaxConcurrentTunnels = 1
+		c.TunnelIdleTimeout = 200 * time.Millisecond
+	}))
+
+	dialUpgrade := func() (*tls.Conn, *http.Response) {
+		t.Helper()
+		conn, err := tls.Dial("tcp", proxySrv.Listener.Addr().String(), &tls.Config{
+			InsecureSkipVerify: true,
+			NextProtos:         []string{"http/1.1"},
+		})
+		if err != nil {
+			t.Fatalf("tls dial proxy: %v", err)
+		}
+		_, err = fmt.Fprintf(conn,
+			"GET %s/ws HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: %s\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+			wsUpstream.URL, strings.TrimPrefix(wsUpstream.URL, "http://"), basicAuthHeader("alice", "s3cr#tPass"),
+		)
+		if err != nil {
+			conn.Close()
+			t.Fatalf("write upgrade: %v", err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			conn.Close()
+			t.Fatalf("read upgrade resp: %v", err)
+		}
+		return conn, resp
 	}
-	ps := newProxyServer(cfg, nil)
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(ps.handle))
-	srv.EnableHTTP2 = true
-	srv.StartTLS()
-	defer func() {
-		srv.Close()
-		ps.closeActiveTunnels()
-	}()
 
-	cc := dialH2ClientConn(t, srv.Listener.Addr().String())
+	c1, r1 := dialUpgrade()
+	defer c1.Close()
+	if r1.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("expected 101 Switching Protocols, got %d", r1.StatusCode)
+	}
+
+	// Second concurrent WebSocket upgrade should hit MaxConcurrentTunnels (503).
+	c2, r2 := dialUpgrade()
+	c2.Close()
+	if r2.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when WebSocket upgrades exceed MaxConcurrentTunnels, got %d", r2.StatusCode)
+	}
+
+	// Idle watchdog should reclaim silent WebSocket upgrade within TunnelIdleTimeout.
+	deadline := time.Now().Add(2 * time.Second)
+	for len(ps.tunnelSem) > 0 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if len(ps.tunnelSem) != 0 {
+		t.Fatal("silent WebSocket upgrade was not reclaimed after TunnelIdleTimeout")
+	}
+
+	// Active WebSocket upgrade must also be forcefully closed when shutdown times out.
+	psLong, srvLong := startTestProxy(t, true, withConfig(func(c *config) {
+		c.TunnelIdleTimeout = 30 * time.Second
+	}))
+	c3Conn, err := tls.Dial("tcp", srvLong.Listener.Addr().String(), &tls.Config{
+		InsecureSkipVerify: true,
+		NextProtos:         []string{"http/1.1"},
+	})
+	if err != nil {
+		t.Fatalf("tls dial srvLong: %v", err)
+	}
+	defer c3Conn.Close()
+	_, _ = fmt.Fprintf(c3Conn,
+		"GET %s/ws HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: %s\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+		wsUpstream.URL, strings.TrimPrefix(wsUpstream.URL, "http://"), basicAuthHeader("alice", "s3cr#tPass"),
+	)
+	r3, err := http.ReadResponse(bufio.NewReader(c3Conn), nil)
+	if err != nil || r3.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("srvLong upgrade failed: err=%v resp=%v", err, r3)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		psLong.shutdown(ctx, srvLong.Config)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("shutdown hung on active WebSocket upgrade")
+	}
+	if len(psLong.tunnelSem) != 0 {
+		t.Fatalf("expected WebSocket tunnel slot released after shutdown, got %d", len(psLong.tunnelSem))
+	}
+}
+
+func TestMaxConcurrentTunnelsLimit(t *testing.T) {
+	ln := startTCPListener(t, func(c net.Conn) { _, _ = io.Copy(io.Discard, c) })
+	_, srv := startTestProxy(t, true, withConfig(func(c *config) {
+		c.TunnelIdleTimeout = 5 * time.Second
+		c.MaxConcurrentTunnels = 1
+	}))
+
+	cc := dialH2ClientConn(t, srv.Listener.Addr().String(), nil)
 	pr1, pw1 := io.Pipe()
 	defer pw1.Close()
 
@@ -1014,53 +1297,26 @@ func TestMaxConcurrentTunnelsLimit(t *testing.T) {
 }
 
 func TestTunnelReadIdleTimeoutAndDisabled(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	defer ln.Close()
-	go func() {
+	ln := startTCPListener(t, func(c net.Conn) {
+		buf := make([]byte, 64)
 		for {
-			c, err := ln.Accept()
+			n, err := c.Read(buf)
+			if n > 0 {
+				_, _ = c.Write(buf[:n])
+			}
 			if err != nil {
 				return
 			}
-			go func(c net.Conn) {
-				defer c.Close()
-				buf := make([]byte, 64)
-				for {
-					n, err := c.Read(buf)
-					if n > 0 {
-						_, _ = c.Write(buf[:n])
-					}
-					if err != nil {
-						return
-					}
-				}
-			}(c)
 		}
-	}()
+	})
 
 	t.Run("silent tunnel reclaimed on idle timeout", func(t *testing.T) {
-		cfg := config{
-			Domains:              []string{"proxy.test.local"},
-			ProxyUser:            "alice",
-			ProxyPass:            "s3cr#tPass",
-			AllowPrivateIPs:      true,
-			UpstreamDialTimeout:  5 * time.Second,
-			TunnelIdleTimeout:    150 * time.Millisecond,
-			MaxConcurrentTunnels: 1,
-		}
-		ps := newProxyServer(cfg, nil)
-		srv := httptest.NewUnstartedServer(http.HandlerFunc(ps.handle))
-		srv.EnableHTTP2 = true
-		srv.StartTLS()
-		defer func() {
-			srv.Close()
-			ps.closeActiveTunnels()
-		}()
+		ps, srv := startTestProxy(t, true, withConfig(func(c *config) {
+			c.TunnelIdleTimeout = 150 * time.Millisecond
+			c.MaxConcurrentTunnels = 1
+		}))
 
-		cc := dialH2ClientConn(t, srv.Listener.Addr().String())
+		cc := dialH2ClientConn(t, srv.Listener.Addr().String(), nil)
 		pr, pw := io.Pipe()
 		defer pw.Close()
 
@@ -1086,25 +1342,12 @@ func TestTunnelReadIdleTimeoutAndDisabled(t *testing.T) {
 	})
 
 	t.Run("idle timeout disabled transfers cleanly", func(t *testing.T) {
-		cfg := config{
-			Domains:              []string{"proxy.test.local"},
-			ProxyUser:            "alice",
-			ProxyPass:            "s3cr#tPass",
-			AllowPrivateIPs:      true,
-			UpstreamDialTimeout:  5 * time.Second,
-			TunnelIdleTimeout:    0,
-			MaxConcurrentTunnels: 4,
-		}
-		ps := newProxyServer(cfg, nil)
-		srv := httptest.NewUnstartedServer(http.HandlerFunc(ps.handle))
-		srv.EnableHTTP2 = true
-		srv.StartTLS()
-		defer func() {
-			srv.Close()
-			ps.closeActiveTunnels()
-		}()
+		_, srv := startTestProxy(t, true, withConfig(func(c *config) {
+			c.TunnelIdleTimeout = 0
+			c.MaxConcurrentTunnels = 4
+		}))
 
-		cc := dialH2ClientConn(t, srv.Listener.Addr().String())
+		cc := dialH2ClientConn(t, srv.Listener.Addr().String(), nil)
 		pr, pw := io.Pipe()
 		resp, err := cc.RoundTrip(&http.Request{
 			Method: http.MethodConnect,
@@ -1130,24 +1373,7 @@ func TestTunnelReadIdleTimeoutAndDisabled(t *testing.T) {
 }
 
 func TestShutdownClosesHTTP1HijackedTunnel(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	defer ln.Close()
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				_, _ = io.Copy(io.Discard, c)
-			}(c)
-		}
-	}()
-
+	ln := startTCPListener(t, func(c net.Conn) { _, _ = io.Copy(io.Discard, c) })
 	ps, proxySrv := startTestProxy(t, true)
 	conn, err := tls.Dial("tcp", proxySrv.Listener.Addr().String(), &tls.Config{
 		InsecureSkipVerify: true,
@@ -1206,6 +1432,36 @@ func BenchmarkAuthorizedFastPath(b *testing.B) {
 	}
 }
 
+func BenchmarkCheckAuthParallelWithActiveScanners(b *testing.B) {
+	ps := newProxyServer(config{
+		Domains:              []string{"proxy.test.local"},
+		ProxyUser:            "alice",
+		ProxyPass:            "s3cr#tPass-long-password-1234567890",
+		UpstreamDialTimeout:  5 * time.Second,
+		MaxConcurrentTunnels: 64,
+	}, nil)
+	ps.authGuard.recordFailure("198.51.100.99:44444", time.Now())
+
+	req := &http.Request{
+		Method:     http.MethodConnect,
+		Host:       "example.com:443",
+		RemoteAddr: "203.0.113.10:52000",
+		Header: http.Header{
+			"Proxy-Authorization": []string{basicAuthHeader("alice", "s3cr#tPass-long-password-1234567890")},
+		},
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if !ps.checkAuth(nil, req) {
+				b.Fatal("expected checkAuth true")
+			}
+		}
+	})
+}
+
 func BenchmarkCopyStream64K(b *testing.B) {
 	payload := bytes.Repeat([]byte("x"), 1<<20) // 1 MiB per op
 	var (
@@ -1218,7 +1474,7 @@ func BenchmarkCopyStream64K(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		r.Reset(payload)
-		if _, err := copyStream(io.Discard, &r, &act, &act.upWriteAt); err != nil {
+		if _, err := copyStream(io.Discard, &r, &act, true); err != nil {
 			b.Fatal(err)
 		}
 	}

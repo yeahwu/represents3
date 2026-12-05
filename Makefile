@@ -40,7 +40,7 @@ docker-down:
 	docker compose down
 
 service-install:
-	id -u represents3 >/dev/null 2>&1 || sudo useradd --system --no-create-home --shell /usr/sbin/nologin represents3
+	id -u represents3 >/dev/null 2>&1 || sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin represents3
 	sudo install -m 0755 $(BINARY) /usr/local/bin/$(BINARY)
 	sudo install -d -m 0750 -o root -g represents3 /etc/represents3
 	@if [ ! -f /etc/represents3/env ]; then \

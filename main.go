@@ -45,13 +45,18 @@ const (
 	h2MaxConcurrentStreams = 256
 	h2MaxReadFrameSize     = 256 * 1024
 	h2StreamRecvWindow     = 4 << 20  // 4 MiB per stream (~160 Mbps @ 200ms RTT)
-	h2ConnRecvWindow       = 16 << 20 // 16 MiB per connection (~640 Mbps @ 200ms RTT)
+	h2ConnRecvWindow       = 16 << 20 // 16 MiB per server connection (~640 Mbps @ 200ms RTT)
 
 	authFailWindow       = 1 * time.Minute
 	authBlockPenalty     = 3 * time.Minute
 	authSweepMinInterval = 30 * time.Second
 	authMaxFailures      = 15
 	authMaxEntries       = 16384
+	authShardCount       = 16
+	authShardMaxEntries  = authMaxEntries / authShardCount
+
+	dnsCacheTTL        = 60 * time.Second
+	dnsCacheMaxEntries = 4096
 )
 
 var (
@@ -126,24 +131,31 @@ type config struct {
 }
 
 type proxyServer struct {
-	dialer      *net.Dialer
-	transport   *http.Transport
-	httpProxy   *httputil.ReverseProxy
-	selfHosts   []string
-	authEnabled bool
-	authHash    [32]byte
-	authGuard   *authLimiter
-	idleTimeout time.Duration
-	tunnelSem   chan struct{}
-	tunnelWG    sync.WaitGroup
-	closingMu   sync.Mutex
-	closing     atomic.Bool
-	forceCtx    context.Context
-	forceCancel context.CancelFunc
+	dialer          *net.Dialer
+	dns             *dnsCache
+	dialTimeout     time.Duration
+	allowPrivateIPs bool
+	transport       *http.Transport
+	httpProxy       *httputil.ReverseProxy
+	selfHosts       []string
+	authEnabled     bool
+	authHash        [32]byte
+	authGuard       *authLimiter
+	idleTimeout     time.Duration
+	tunnelSem       chan struct{}
+	tunnelWG        sync.WaitGroup
+	closingMu       sync.Mutex
+	closing         atomic.Bool
+	forceCtx        context.Context
+	forceCancel     context.CancelFunc
 }
 
 type authLimiter struct {
-	count       atomic.Int64
+	active atomic.Int64
+	shards [authShardCount]authShard
+}
+
+type authShard struct {
 	mu          sync.RWMutex
 	entries     map[netip.Addr]*authAttempt
 	lastCleanup time.Time
@@ -156,10 +168,23 @@ type authAttempt struct {
 }
 
 func newAuthLimiter() *authLimiter {
-	return &authLimiter{
-		entries:     make(map[netip.Addr]*authAttempt),
-		lastCleanup: time.Now(),
+	now := time.Now()
+	l := &authLimiter{}
+	for i := range l.shards {
+		l.shards[i].entries = make(map[netip.Addr]*authAttempt)
+		l.shards[i].lastCleanup = now
 	}
+	return l
+}
+
+func authShardIndex(key netip.Addr) uint32 {
+	b := key.As16()
+	h := uint32(2166136261)
+	for _, c := range b {
+		h ^= uint32(c)
+		h *= 16777619
+	}
+	return h & (authShardCount - 1)
 }
 
 func parseAuthKey(addr string) (netip.Addr, bool) {
@@ -178,27 +203,37 @@ func parseAuthKey(addr string) (netip.Addr, bool) {
 	return ip, true
 }
 
+func (l *authLimiter) hasEntries() bool {
+	return l != nil && l.active.Load() > 0
+}
+
+func (l *authLimiter) check(key netip.Addr, now time.Time) (blocked, tracked bool) {
+	s := &l.shards[authShardIndex(key)]
+	s.mu.RLock()
+	e, exists := s.entries[key]
+	blocked = exists && now.Before(e.blockedUntil)
+	needSweep := now.Sub(s.lastCleanup) >= 2*time.Minute
+	s.mu.RUnlock()
+
+	if needSweep {
+		s.mu.Lock()
+		if now.Sub(s.lastCleanup) >= 2*time.Minute {
+			l.sweepShardLocked(s, now)
+		}
+		s.mu.Unlock()
+	}
+	return blocked, exists
+}
+
 func (l *authLimiter) isBlocked(addr string, now time.Time) bool {
-	if l == nil || l.count.Load() == 0 {
+	if !l.hasEntries() {
 		return false
 	}
 	key, ok := parseAuthKey(addr)
 	if !ok {
 		return false
 	}
-	l.mu.RLock()
-	e, exists := l.entries[key]
-	blocked := exists && now.Before(e.blockedUntil)
-	needSweep := now.Sub(l.lastCleanup) >= 2*time.Minute
-	l.mu.RUnlock()
-
-	if needSweep {
-		l.mu.Lock()
-		if now.Sub(l.lastCleanup) >= 2*time.Minute {
-			l.sweepLocked(now)
-		}
-		l.mu.Unlock()
-	}
+	blocked, _ := l.check(key, now)
 	return blocked
 }
 
@@ -210,10 +245,15 @@ func (l *authLimiter) recordFailure(addr string, now time.Time) bool {
 	if !ok {
 		return false
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
+	return l.recordFailureKey(key, now)
+}
 
-	if e, exists := l.entries[key]; exists {
+func (l *authLimiter) recordFailureKey(key netip.Addr, now time.Time) bool {
+	s := &l.shards[authShardIndex(key)]
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if e, exists := s.entries[key]; exists {
 		if now.Before(e.blockedUntil) {
 			return false
 		}
@@ -230,50 +270,185 @@ func (l *authLimiter) recordFailure(addr string, now time.Time) bool {
 		return false
 	}
 
-	if len(l.entries) >= authMaxEntries {
-		if now.Sub(l.lastCleanup) >= authSweepMinInterval {
-			l.sweepLocked(now)
+	if len(s.entries) >= authShardMaxEntries {
+		if now.Sub(s.lastCleanup) >= authSweepMinInterval {
+			l.sweepShardLocked(s, now)
 		}
-		if len(l.entries) >= authMaxEntries {
-			for k := range l.entries {
-				delete(l.entries, k)
-				break
+		if len(s.entries) >= authShardMaxEntries {
+			var (
+				evictKey     netip.Addr
+				hasEvict     bool
+				earliestTime time.Time
+			)
+			for k, entry := range s.entries {
+				if !now.Before(entry.blockedUntil) {
+					evictKey = k
+					hasEvict = true
+					break
+				}
+				if !hasEvict || entry.blockedUntil.Before(earliestTime) {
+					evictKey = k
+					earliestTime = entry.blockedUntil
+					hasEvict = true
+				}
+			}
+			if hasEvict {
+				delete(s.entries, evictKey)
+				l.active.Add(-1)
 			}
 		}
 	}
-	l.entries[key] = &authAttempt{fails: 1, windowStart: now}
-	l.count.Store(int64(len(l.entries)))
+	s.entries[key] = &authAttempt{fails: 1, windowStart: now}
+	l.active.Add(1)
 	return false
 }
 
 func (l *authLimiter) reset(addr string) {
-	if l == nil || l.count.Load() == 0 {
+	if !l.hasEntries() {
 		return
 	}
-	key, ok := parseAuthKey(addr)
-	if !ok {
-		return
+	if key, ok := parseAuthKey(addr); ok {
+		l.resetKey(key)
 	}
-	l.mu.RLock()
-	_, exists := l.entries[key]
-	l.mu.RUnlock()
-	if !exists {
-		return
-	}
-	l.mu.Lock()
-	delete(l.entries, key)
-	l.count.Store(int64(len(l.entries)))
-	l.mu.Unlock()
 }
 
-func (l *authLimiter) sweepLocked(now time.Time) {
-	l.lastCleanup = now
-	for k, e := range l.entries {
+func (l *authLimiter) resetKey(key netip.Addr) {
+	s := &l.shards[authShardIndex(key)]
+	s.mu.Lock()
+	if _, exists := s.entries[key]; exists {
+		delete(s.entries, key)
+		l.active.Add(-1)
+	}
+	s.mu.Unlock()
+}
+
+func (l *authLimiter) sweepShardLocked(s *authShard, now time.Time) {
+	s.lastCleanup = now
+	var removed int64
+	for k, e := range s.entries {
 		if now.After(e.blockedUntil) && now.Sub(e.windowStart) > authFailWindow {
-			delete(l.entries, k)
+			delete(s.entries, k)
+			removed++
 		}
 	}
-	l.count.Store(int64(len(l.entries)))
+	if removed > 0 {
+		l.active.Add(-removed)
+	}
+}
+
+type dnsEntry struct {
+	addrs     []netip.Addr
+	expiresAt time.Time
+}
+
+type dnsCall struct {
+	done  chan struct{}
+	addrs []netip.Addr
+	err   error
+}
+
+type dnsCache struct {
+	lookupFn func(ctx context.Context, host string) ([]netip.Addr, error)
+	mu       sync.RWMutex
+	entries  map[string]dnsEntry
+	inflight map[string]*dnsCall
+}
+
+func newDNSCache(lookupFn func(ctx context.Context, host string) ([]netip.Addr, error)) *dnsCache {
+	if lookupFn == nil {
+		lookupFn = func(ctx context.Context, host string) ([]netip.Addr, error) {
+			return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		}
+	}
+	return &dnsCache{
+		lookupFn: lookupFn,
+		entries:  make(map[string]dnsEntry),
+		inflight: make(map[string]*dnsCall),
+	}
+}
+
+func (c *dnsCache) lookup(ctx context.Context, host string, timeout time.Duration) ([]netip.Addr, bool, error) {
+	key := strings.ToLower(strings.TrimSuffix(host, "."))
+	now := time.Now()
+
+	c.mu.RLock()
+	if e, ok := c.entries[key]; ok && now.Before(e.expiresAt) {
+		c.mu.RUnlock()
+		return e.addrs, true, nil
+	}
+	c.mu.RUnlock()
+
+	c.mu.Lock()
+	if e, ok := c.entries[key]; ok && now.Before(e.expiresAt) {
+		c.mu.Unlock()
+		return e.addrs, true, nil
+	}
+	if call, ok := c.inflight[key]; ok {
+		c.mu.Unlock()
+		select {
+		case <-call.done:
+			return call.addrs, false, call.err
+		case <-ctx.Done():
+			return nil, false, ctx.Err()
+		}
+	}
+	call := &dnsCall{done: make(chan struct{})}
+	c.inflight[key] = call
+	c.mu.Unlock()
+
+	go func() {
+		lookupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+		rawAddrs, err := c.lookupFn(lookupCtx, host)
+		cancel()
+
+		var addrs []netip.Addr
+		if err == nil && len(rawAddrs) > 0 {
+			addrs = make([]netip.Addr, 0, len(rawAddrs))
+			for _, a := range rawAddrs {
+				addrs = append(addrs, a.Unmap())
+			}
+		} else if err == nil {
+			err = &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+		}
+
+		c.mu.Lock()
+		delete(c.inflight, key)
+		if err == nil {
+			fin := time.Now()
+			if len(c.entries) >= dnsCacheMaxEntries {
+				for k, v := range c.entries {
+					if !fin.Before(v.expiresAt) {
+						delete(c.entries, k)
+					}
+				}
+				if len(c.entries) >= dnsCacheMaxEntries {
+					for k := range c.entries {
+						delete(c.entries, k)
+						break
+					}
+				}
+			}
+			c.entries[key] = dnsEntry{addrs: addrs, expiresAt: fin.Add(dnsCacheTTL)}
+		}
+		c.mu.Unlock()
+
+		call.addrs, call.err = addrs, err
+		close(call.done)
+	}()
+
+	select {
+	case <-call.done:
+		return call.addrs, false, call.err
+	case <-ctx.Done():
+		return nil, false, ctx.Err()
+	}
+}
+
+func (c *dnsCache) invalidate(host string) {
+	key := strings.ToLower(strings.TrimSuffix(host, "."))
+	c.mu.Lock()
+	delete(c.entries, key)
+	c.mu.Unlock()
 }
 
 func main() {
@@ -313,11 +488,16 @@ func main() {
 	}
 	slog.SetDefault(logger)
 
+	if err := ensureWritableDir(cfg.CertCacheDir); err != nil {
+		slog.Error("certificate cache directory check failed", "error", err)
+		os.Exit(1)
+	}
+
 	if configPath != "" {
 		slog.Info("loaded config file", "path", configPath)
 	}
 	if cfg.AcmeEmail == "" {
-		slog.Warn("ACME_EMAIL is empty; certificate expiry notifications are disabled")
+		slog.Warn("ACME_EMAIL is empty; ACME account will be registered without contact email")
 	}
 	if cfg.AllowNoAuth && cfg.ProxyUser == "" {
 		slog.Warn("proxy authentication is DISABLED (ALLOW_NO_AUTH=true)")
@@ -337,9 +517,6 @@ func main() {
 	httpErrLog := slog.NewLogLogger(logger.Handler(), slog.LevelWarn)
 	ps := newProxyServer(cfg, httpErrLog)
 
-	tlsCfg := manager.TLSConfig()
-	tlsCfg.MinVersion = tls.VersionTLS12
-
 	httpsSrv := &http.Server{
 		Addr:              cfg.ListenHTTPS,
 		Handler:           http.HandlerFunc(ps.handle),
@@ -347,8 +524,8 @@ func main() {
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    maxHeaderBytes,
 		ErrorLog:          httpErrLog,
-		TLSConfig:         tlsCfg,
-		HTTP2:             newHTTP2Config(h2MaxConcurrentStreams),
+		TLSConfig:         manager.TLSConfig(),
+		HTTP2:             newHTTP2Config(true),
 	}
 
 	var httpSrv *http.Server
@@ -369,7 +546,6 @@ func main() {
 
 	var httpLn net.Listener
 	if httpSrv != nil {
-		var err error
 		httpLn, err = listenCfg.Listen(context.Background(), "tcp", cfg.ListenHTTP)
 		if err != nil {
 			slog.Error("HTTP listen failed", "addr", cfg.ListenHTTP, "error", err)
@@ -435,7 +611,6 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	ps.shutdown(shutdownCtx, httpsSrv)
 	cancel()
-	ps.forceCancel()
 	stopWG.Wait()
 	ps.transport.CloseIdleConnections()
 
@@ -445,16 +620,21 @@ func main() {
 	}
 }
 
-func newHTTP2Config(maxStreams int) *http.HTTP2Config {
-	return &http.HTTP2Config{
-		MaxConcurrentStreams:          maxStreams,
-		MaxReadFrameSize:              h2MaxReadFrameSize,
-		MaxReceiveBufferPerConnection: h2ConnRecvWindow,
-		MaxReceiveBufferPerStream:     h2StreamRecvWindow,
-		SendPingTimeout:               30 * time.Second,
-		PingTimeout:                   15 * time.Second,
-		WriteByteTimeout:              30 * time.Second,
+func newHTTP2Config(server bool) *http.HTTP2Config {
+	// For client Transport (server=false), leave MaxReceiveBufferPerConnection at 0
+	// so Go retains its 1 GiB transportDefaultConnFlow across multiplexed streams.
+	cfg := &http.HTTP2Config{
+		MaxReadFrameSize:          h2MaxReadFrameSize,
+		MaxReceiveBufferPerStream: h2StreamRecvWindow,
+		SendPingTimeout:           30 * time.Second,
+		PingTimeout:               15 * time.Second,
+		WriteByteTimeout:          30 * time.Second,
 	}
+	if server {
+		cfg.MaxConcurrentStreams = h2MaxConcurrentStreams
+		cfg.MaxReceiveBufferPerConnection = h2ConnRecvWindow
+	}
+	return cfg
 }
 
 func newProxyServer(cfg config, httpErrLog *log.Logger) *proxyServer {
@@ -463,10 +643,13 @@ func newProxyServer(cfg config, httpErrLog *log.Logger) *proxyServer {
 		KeepAliveConfig: tcpKeepAlive,
 		Control:         safeDialControl(cfg.AllowPrivateIPs),
 	}
+	dialer.SetMultipathTCP(true)
 
 	selfHosts := make([]string, 0, len(cfg.Domains))
 	for _, d := range cfg.Domains {
-		if h := stripHost(d); h != "" {
+		if h, err := normalizeDomain(d); err == nil {
+			selfHosts = append(selfHosts, h)
+		} else if h := strings.ToLower(stripHost(d)); h != "" {
 			selfHosts = append(selfHosts, h)
 		}
 	}
@@ -476,8 +659,20 @@ func newProxyServer(cfg config, httpErrLog *log.Logger) *proxyServer {
 	}
 
 	forceCtx, forceCancel := context.WithCancel(context.Background())
+	ps := &proxyServer{
+		dialer:          dialer,
+		dns:             newDNSCache(nil),
+		dialTimeout:     cfg.UpstreamDialTimeout,
+		allowPrivateIPs: cfg.AllowPrivateIPs,
+		selfHosts:       selfHosts,
+		idleTimeout:     cfg.TunnelIdleTimeout,
+		tunnelSem:       make(chan struct{}, cfg.MaxConcurrentTunnels),
+		forceCtx:        forceCtx,
+		forceCancel:     forceCancel,
+	}
+
 	tr := &http.Transport{
-		DialContext:           dialer.DialContext,
+		DialContext:           ps.dialUpstream,
 		ForceAttemptHTTP2:     true,
 		DisableCompression:    true,
 		MaxIdleConns:          512,
@@ -492,18 +687,9 @@ func newProxyServer(cfg config, httpErrLog *log.Logger) *proxyServer {
 			MinVersion:         tls.VersionTLS12,
 			ClientSessionCache: tls.NewLRUClientSessionCache(256),
 		},
-		HTTP2: newHTTP2Config(0),
+		HTTP2: newHTTP2Config(false),
 	}
-
-	ps := &proxyServer{
-		dialer:      dialer,
-		transport:   tr,
-		selfHosts:   selfHosts,
-		idleTimeout: cfg.TunnelIdleTimeout,
-		tunnelSem:   make(chan struct{}, cfg.MaxConcurrentTunnels),
-		forceCtx:    forceCtx,
-		forceCancel: forceCancel,
-	}
+	ps.transport = tr
 
 	ps.httpProxy = &httputil.ReverseProxy{
 		Transport:  tr,
@@ -536,10 +722,22 @@ func newProxyServer(cfg config, httpErrLog *log.Logger) *proxyServer {
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			if r := resp.Request; r != nil && slog.Default().Enabled(r.Context(), slog.LevelInfo) {
-				slog.Info("HTTP request proxied",
-					"proto", r.Proto, "client", r.RemoteAddr, "method", r.Method,
-					"target", r.URL.Host, "status", resp.StatusCode,
+				slog.LogAttrs(r.Context(), slog.LevelInfo, "HTTP request proxied",
+					slog.String("proto", r.Proto),
+					slog.String("client", r.RemoteAddr),
+					slog.String("method", r.Method),
+					slog.String("target", r.URL.Host),
+					slog.Int("status", resp.StatusCode),
 				)
+			}
+			if resp.StatusCode == http.StatusSwitchingProtocols && ps.idleTimeout > 0 {
+				if rwc, ok := resp.Body.(io.ReadWriteCloser); ok {
+					var extraAbort func()
+					if resp.Request != nil {
+						extraAbort, _ = resp.Request.Context().Value(upgradeAbortCtxKey{}).(func())
+					}
+					resp.Body = newIdleRWC(rwc, ps.idleTimeout, extraAbort)
+				}
 			}
 			return nil
 		},
@@ -552,6 +750,91 @@ func newProxyServer(cfg config, httpErrLog *log.Logger) *proxyServer {
 		ps.authHash = sha256.Sum256([]byte(token))
 	}
 	return ps
+}
+
+type blockedIPError struct {
+	ip netip.Addr
+}
+
+func (e blockedIPError) Error() string {
+	return "blocked private/reserved target ip: " + e.ip.String()
+}
+
+func (p *proxyServer) dialUpstream(ctx context.Context, network, address string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return p.dialer.DialContext(ctx, network, address)
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return p.dialer.DialContext(ctx, network, address)
+	}
+
+	timeout := p.dialTimeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+
+	addrs, fromCache, err := p.dns.lookup(ctx, host, timeout)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := p.dialAddrs(ctx, network, port, addrs)
+	if err == nil || !fromCache || ctx.Err() != nil {
+		return conn, err
+	}
+	var blockedErr blockedIPError
+	if errors.As(err, &blockedErr) {
+		return nil, err
+	}
+
+	p.dns.invalidate(host)
+	freshAddrs, _, lookupErr := p.dns.lookup(ctx, host, timeout)
+	if lookupErr != nil {
+		return nil, err
+	}
+	return p.dialAddrs(ctx, network, port, freshAddrs)
+}
+
+func (p *proxyServer) dialAddrs(ctx context.Context, network, port string, addrs []netip.Addr) (net.Conn, error) {
+	var firstErr error
+	for i, ip := range addrs {
+		if !p.allowPrivateIPs && isBlockedTargetIP(ip) {
+			if firstErr == nil {
+				firstErr = blockedIPError{ip: ip}
+			}
+			continue
+		}
+		attemptCtx := ctx
+		var cancel context.CancelFunc
+		if rem := len(addrs) - i; rem > 1 && p.dialTimeout > 0 {
+			budget := p.dialTimeout / time.Duration(rem)
+			if dl, ok := ctx.Deadline(); ok {
+				if d := time.Until(dl) / time.Duration(rem); d < budget {
+					budget = d
+				}
+			}
+			if budget > 250*time.Millisecond {
+				attemptCtx, cancel = context.WithTimeout(ctx, budget)
+			}
+		}
+		conn, err := p.dialer.DialContext(attemptCtx, network, net.JoinHostPort(ip.String(), port))
+		if cancel != nil {
+			cancel()
+		}
+		if err == nil {
+			return conn, nil
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	if firstErr == nil {
+		firstErr = errors.New("no usable upstream addresses")
+	}
+	return nil, firstErr
 }
 
 func (p *proxyServer) handle(w http.ResponseWriter, r *http.Request) {
@@ -572,33 +855,57 @@ func (p *proxyServer) handle(w http.ResponseWriter, r *http.Request) {
 func (p *proxyServer) checkAuth(w http.ResponseWriter, r *http.Request) bool {
 	raw := r.Header.Get("Proxy-Authorization")
 	if strings.TrimSpace(raw) == "" {
-		if slog.Default().Enabled(r.Context(), slog.LevelDebug) {
-			slog.Debug("proxy auth required",
-				"client", r.RemoteAddr, "proto", r.Proto, "method", r.Method, "host", r.Host)
-		}
+		slog.LogAttrs(r.Context(), slog.LevelDebug, "proxy auth required",
+			slog.String("client", r.RemoteAddr),
+			slog.String("proto", r.Proto),
+			slog.String("method", r.Method),
+			slog.String("host", r.Host),
+		)
 		requireProxyAuth(w)
 		return false
 	}
 
-	now := time.Now()
-	if p.authGuard.isBlocked(r.RemoteAddr, now) {
-		http.Error(w, "too many failed authentication attempts", http.StatusTooManyRequests)
-		return false
+	var (
+		key     netip.Addr
+		keyOK   bool
+		tracked bool
+	)
+	if p.authGuard.hasEntries() {
+		key, keyOK = parseAuthKey(r.RemoteAddr)
+		if keyOK {
+			var blocked bool
+			blocked, tracked = p.authGuard.check(key, time.Now())
+			if blocked {
+				http.Error(w, "too many failed authentication attempts", http.StatusTooManyRequests)
+				return false
+			}
+		}
 	}
 
 	if !p.authorized(raw) {
-		if p.authGuard.recordFailure(r.RemoteAddr, now) {
-			slog.Warn("client IP temporarily blocked after repeated auth failures",
-				"client", r.RemoteAddr, "penalty", authBlockPenalty)
-		} else if slog.Default().Enabled(r.Context(), slog.LevelDebug) {
-			slog.Debug("proxy auth failed",
-				"client", r.RemoteAddr, "proto", r.Proto, "method", r.Method, "host", r.Host)
+		if !keyOK {
+			key, keyOK = parseAuthKey(r.RemoteAddr)
+		}
+		if keyOK && p.authGuard.recordFailureKey(key, time.Now()) {
+			slog.LogAttrs(r.Context(), slog.LevelWarn, "client IP temporarily blocked after repeated auth failures",
+				slog.String("client", r.RemoteAddr),
+				slog.Duration("penalty", authBlockPenalty),
+			)
+		} else {
+			slog.LogAttrs(r.Context(), slog.LevelDebug, "proxy auth failed",
+				slog.String("client", r.RemoteAddr),
+				slog.String("proto", r.Proto),
+				slog.String("method", r.Method),
+				slog.String("host", r.Host),
+			)
 		}
 		requireProxyAuth(w)
 		return false
 	}
 
-	p.authGuard.reset(r.RemoteAddr)
+	if tracked {
+		p.authGuard.resetKey(key)
+	}
 	return true
 }
 
@@ -614,7 +921,7 @@ func (p *proxyServer) isProxyRequest(r *http.Request) bool {
 	if r.URL != nil && r.URL.IsAbs() {
 		return true
 	}
-	return r.ProtoMajor >= 2 && r.Host != "" && !p.isSelfHost(r.Host)
+	return r.ProtoMajor >= 2 && stripHost(r.Host) != "" && !p.isSelfHost(r.Host)
 }
 
 func (p *proxyServer) authorized(raw string) bool {
@@ -637,23 +944,36 @@ func (p *proxyServer) authorized(raw string) bool {
 	return subtle.ConstantTimeCompare(sum[:], p.authHash[:]) == 1
 }
 
-func (p *proxyServer) handleConnect(w http.ResponseWriter, r *http.Request) {
-	if !p.beginTunnel() {
+func (p *proxyServer) acquireTunnel(w http.ResponseWriter, r *http.Request, target string) (func(), bool) {
+	p.closingMu.Lock()
+	if p.closing.Load() {
+		p.closingMu.Unlock()
 		http.Error(w, "proxy is shutting down", http.StatusServiceUnavailable)
-		return
+		return nil, false
 	}
-	defer p.tunnelWG.Done()
+	p.tunnelWG.Add(1)
+	p.closingMu.Unlock()
 
 	select {
 	case p.tunnelSem <- struct{}{}:
-		defer func() { <-p.tunnelSem }()
+		return func() {
+			<-p.tunnelSem
+			p.tunnelWG.Done()
+		}, true
 	default:
-		slog.Warn("max concurrent tunnels reached", "client", r.RemoteAddr, "target", r.Host)
+		p.tunnelWG.Done()
+		slog.Warn("max concurrent tunnels reached", "client", r.RemoteAddr, "target", target)
 		http.Error(w, "too many active tunnels", http.StatusServiceUnavailable)
+		return nil, false
+	}
+}
+
+func (p *proxyServer) handleConnect(w http.ResponseWriter, r *http.Request) {
+	if p.closing.Load() {
+		http.Error(w, "proxy is shutting down", http.StatusServiceUnavailable)
 		return
 	}
 
-	start := time.Now()
 	host := r.Host
 	if host == "" && r.URL != nil {
 		host = r.URL.Host
@@ -668,9 +988,16 @@ func (p *proxyServer) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	release, ok := p.acquireTunnel(w, r, target)
+	if !ok {
+		return
+	}
+	defer release()
+
+	start := time.Now()
 	dialCtx, dialCancel := context.WithCancel(r.Context())
 	stopForceDial := context.AfterFunc(p.forceCtx, dialCancel)
-	dst, err := p.dialer.DialContext(dialCtx, "tcp", target)
+	dst, err := p.dialUpstream(dialCtx, "tcp", target)
 	stopForceDial()
 	dialCancel()
 	if err != nil {
@@ -688,7 +1015,7 @@ func (p *proxyServer) handleConnect(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *proxyServer) handleConnectH2(w http.ResponseWriter, r *http.Request, dst net.Conn, target string, start time.Time) {
-	rc := http.NewResponseController(w)
+	rc := *http.NewResponseController(w)
 	w.WriteHeader(http.StatusOK)
 	if err := rc.Flush(); err != nil {
 		return
@@ -701,7 +1028,7 @@ func (p *proxyServer) handleConnectH2(w http.ResponseWriter, r *http.Request, ds
 	abort := func() {
 		abortMu.Lock()
 		if !retired {
-			_ = rc.SetWriteDeadline(time.Unix(1, 0))
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Unix(1, 0))
 		}
 		abortMu.Unlock()
 		_ = r.Body.Close()
@@ -767,29 +1094,24 @@ func (p *proxyServer) pipeTunnel(
 	stopForce := context.AfterFunc(p.forceCtx, abort)
 	defer stopForce()
 
-	if slog.Default().Enabled(r.Context(), slog.LevelDebug) {
-		slog.Debug("CONNECT tunnel established", "proto", r.Proto, "client", r.RemoteAddr, "target", target)
-	}
-
-	var (
-		act      *tunnelActivity
-		upSlot   *atomic.Int64
-		dnSlot   *atomic.Int64
-		stopIdle = func() {}
+	slog.LogAttrs(r.Context(), slog.LevelDebug, "CONNECT tunnel established",
+		slog.String("proto", r.Proto),
+		slog.String("client", r.RemoteAddr),
+		slog.String("target", target),
 	)
+
+	var act *tunnelActivity
 	if p.idleTimeout > 0 {
 		act = &tunnelActivity{start: start}
-		upSlot = &act.upWriteAt
-		dnSlot = &act.dnWriteAt
-		stopIdle = act.startWatchdog(p.idleTimeout, abort)
+		stopIdle := act.startWatchdog(p.idleTimeout, abort)
+		defer stopIdle()
 	}
-	defer stopIdle()
 
 	var txBytes int64
 	upDone := make(chan struct{})
 	go func() {
 		defer close(upDone)
-		n, err := copyStream(dst, clientReader, act, upSlot)
+		n, err := copyStream(dst, clientReader, act, true)
 		txBytes = n
 		if err == nil {
 			closeWrite(dst)
@@ -798,7 +1120,7 @@ func (p *proxyServer) pipeTunnel(
 		}
 	}()
 
-	rxBytes, err := copyStream(clientWriter, dst, act, dnSlot)
+	rxBytes, err := copyStream(clientWriter, dst, act, false)
 	if err != nil {
 		abort()
 		<-upDone
@@ -813,9 +1135,13 @@ func (p *proxyServer) pipeTunnel(
 	}
 
 	if slog.Default().Enabled(r.Context(), slog.LevelInfo) {
-		slog.Info("CONNECT tunnel closed",
-			"proto", r.Proto, "client", r.RemoteAddr, "target", target,
-			"tx_bytes", txBytes, "rx_bytes", rxBytes, "duration", time.Since(start),
+		slog.LogAttrs(r.Context(), slog.LevelInfo, "CONNECT tunnel closed",
+			slog.String("proto", r.Proto),
+			slog.String("client", r.RemoteAddr),
+			slog.String("target", target),
+			slog.Int64("tx_bytes", txBytes),
+			slog.Int64("rx_bytes", rxBytes),
+			slog.Duration("duration", time.Since(start)),
 		)
 	}
 }
@@ -825,28 +1151,154 @@ func (p *proxyServer) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "proxy is shutting down", http.StatusServiceUnavailable)
 		return
 	}
+	if r.URL == nil {
+		http.Error(w, "bad proxy request", http.StatusBadRequest)
+		return
+	}
 
-	if r.URL != nil && r.URL.IsAbs() {
-		if !strings.EqualFold(r.URL.Scheme, "http") && !strings.EqualFold(r.URL.Scheme, "https") {
+	target := r.Host
+	if r.URL.IsAbs() {
+		if !strings.EqualFold(r.URL.Scheme, "http") {
 			http.Error(w, "unsupported target scheme", http.StatusBadRequest)
 			return
 		}
-		if r.URL.Host == "" {
+		if r.URL.User != nil {
 			http.Error(w, "bad proxy request", http.StatusBadRequest)
 			return
 		}
-		if p.isSelfHost(r.URL.Host) {
-			http.Error(w, "proxy loop detected", http.StatusBadRequest)
+		target = r.URL.Host
+	}
+
+	normalizedTarget, err := normalizeTarget(target, "80")
+	if err != nil {
+		http.Error(w, "invalid target host", http.StatusBadRequest)
+		return
+	}
+	if p.isSelfHost(normalizedTarget) {
+		http.Error(w, "proxy loop detected", http.StatusBadRequest)
+		return
+	}
+
+	if isUpgradeRequest(r.Header) {
+		release, ok := p.acquireTunnel(w, r, normalizedTarget)
+		if !ok {
 			return
 		}
+		defer release()
+
+		uw := &upgradeCaptureWriter{ResponseWriter: w}
+		ctx, cancel := context.WithCancel(r.Context())
+		abort := func() {
+			cancel()
+			uw.closeConn()
+		}
+		stopForce := context.AfterFunc(p.forceCtx, abort)
+		defer func() {
+			stopForce()
+			cancel()
+		}()
+		w = uw
+		r = r.WithContext(context.WithValue(ctx, upgradeAbortCtxKey{}, abort))
 	}
 
 	p.httpProxy.ServeHTTP(w, r)
 }
 
+func isUpgradeRequest(h http.Header) bool {
+	if h.Get("Upgrade") == "" {
+		return false
+	}
+	for _, v := range h["Connection"] {
+		for tok := range strings.SplitSeq(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(tok), "Upgrade") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+type upgradeAbortCtxKey struct{}
+
+type upgradeCaptureWriter struct {
+	http.ResponseWriter
+	mu   sync.Mutex
+	conn net.Conn
+}
+
+func (u *upgradeCaptureWriter) Unwrap() http.ResponseWriter { return u.ResponseWriter }
+
+func (u *upgradeCaptureWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, brw, err := http.NewResponseController(u.ResponseWriter).Hijack()
+	if err == nil {
+		u.mu.Lock()
+		u.conn = conn
+		u.mu.Unlock()
+	}
+	return conn, brw, err
+}
+
+func (u *upgradeCaptureWriter) closeConn() {
+	u.mu.Lock()
+	c := u.conn
+	u.mu.Unlock()
+	if c != nil {
+		_ = c.Close()
+	}
+}
+
+type idleRWC struct {
+	rwc      io.ReadWriteCloser
+	act      tunnelActivity
+	stopIdle func()
+}
+
+func newIdleRWC(rwc io.ReadWriteCloser, idleTimeout time.Duration, extraAbort func()) *idleRWC {
+	c := &idleRWC{
+		rwc: rwc,
+		act: tunnelActivity{start: time.Now()},
+	}
+	c.stopIdle = c.act.startWatchdog(idleTimeout, func() {
+		_ = rwc.Close()
+		if extraAbort != nil {
+			extraAbort()
+		}
+	})
+	return c
+}
+
+func (c *idleRWC) Read(p []byte) (int, error) {
+	n, err := c.rwc.Read(p)
+	if n > 0 {
+		c.act.touch(c.act.nowNs())
+	}
+	return n, err
+}
+
+func (c *idleRWC) Write(p []byte) (int, error) {
+	c.act.up.v.Store(c.act.nowNs())
+	n, err := c.rwc.Write(p)
+	now := c.act.nowNs()
+	c.act.touch(now)
+	c.act.up.v.Store(0)
+	return n, err
+}
+
+func (c *idleRWC) CloseWrite() error {
+	if cw, ok := c.rwc.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}
+
+func (c *idleRWC) Close() error {
+	c.stopIdle()
+	return c.rwc.Close()
+}
+
 type h2FlushWriter struct {
 	w  http.ResponseWriter
-	rc *http.ResponseController
+	rc http.ResponseController
 }
 
 func (fw h2FlushWriter) Write(p []byte) (int, error) {
@@ -857,11 +1309,16 @@ func (fw h2FlushWriter) Write(p []byte) (int, error) {
 	return n, fw.rc.Flush()
 }
 
+type paddedAtomicInt64 struct {
+	v atomic.Int64
+	_ [56]byte
+}
+
 type tunnelActivity struct {
-	start     time.Time
-	lastIO    atomic.Int64
-	upWriteAt atomic.Int64
-	dnWriteAt atomic.Int64
+	start  time.Time
+	lastIO paddedAtomicInt64
+	up     paddedAtomicInt64
+	dn     paddedAtomicInt64
 }
 
 func (a *tunnelActivity) nowNs() int64 {
@@ -872,8 +1329,8 @@ func (a *tunnelActivity) nowNs() int64 {
 }
 
 func (a *tunnelActivity) touch(now int64) {
-	if now-a.lastIO.Load() >= int64(activityGranularity) {
-		a.lastIO.Store(now)
+	if now-a.lastIO.v.Load() >= int64(activityGranularity) {
+		a.lastIO.v.Store(now)
 	}
 }
 
@@ -881,7 +1338,7 @@ func (a *tunnelActivity) startWatchdog(idleTimeout time.Duration, onTimeout func
 	if a.start.IsZero() {
 		a.start = time.Now()
 	}
-	a.lastIO.Store(a.nowNs())
+	a.lastIO.v.Store(a.nowNs())
 	if idleTimeout <= 0 {
 		return func() {}
 	}
@@ -895,11 +1352,14 @@ func (a *tunnelActivity) startWatchdog(idleTimeout time.Duration, onTimeout func
 	var check func()
 	check = func() {
 		cur := a.nowNs()
-		rem := timeoutNs - (cur - a.lastIO.Load())
-		if uw := a.upWriteAt.Load(); uw != 0 {
+		uw := a.up.v.Load()
+		dw := a.dn.v.Load()
+		last := max(a.lastIO.v.Load(), uw, dw)
+		rem := timeoutNs - (cur - last)
+		if uw != 0 {
 			rem = min(rem, timeoutNs-(cur-uw))
 		}
-		if dw := a.dnWriteAt.Load(); dw != 0 {
+		if dw != 0 {
 			rem = min(rem, timeoutNs-(cur-dw))
 		}
 		mu.Lock()
@@ -929,22 +1389,31 @@ func (a *tunnelActivity) startWatchdog(idleTimeout time.Duration, onTimeout func
 	}
 }
 
-func copyStream(dst io.Writer, src io.Reader, act *tunnelActivity, writeSlot *atomic.Int64) (int64, error) {
+func copyStream(dst io.Writer, src io.Reader, act *tunnelActivity, isUplink bool) (int64, error) {
 	bp := copyBufPool.Get().(*[]byte)
 	defer copyBufPool.Put(bp)
 	buf := *bp
+
+	var writeSlot *atomic.Int64
+	if act != nil {
+		if isUplink {
+			writeSlot = &act.up.v
+		} else {
+			writeSlot = &act.dn.v
+		}
+	}
 
 	var total int64
 	for {
 		nr, rerr := src.Read(buf)
 		if nr > 0 {
 			if act != nil {
-				now := act.nowNs()
-				act.touch(now)
-				writeSlot.Store(now)
+				writeSlot.Store(act.nowNs())
 			}
 			nw, werr := dst.Write(buf[:nr])
 			if act != nil {
+				now := act.nowNs()
+				act.touch(now)
 				writeSlot.Store(0)
 			}
 			total += int64(nw)
@@ -953,9 +1422,6 @@ func copyStream(dst io.Writer, src io.Reader, act *tunnelActivity, writeSlot *at
 			}
 			if nw != nr {
 				return total, io.ErrShortWrite
-			}
-			if act != nil {
-				act.touch(act.nowNs())
 			}
 		}
 		if rerr != nil {
@@ -973,20 +1439,12 @@ func closeWrite(c any) {
 	}
 }
 
-func (p *proxyServer) beginTunnel() bool {
-	p.closingMu.Lock()
-	defer p.closingMu.Unlock()
-	if p.closing.Load() {
-		return false
-	}
-	p.tunnelWG.Add(1)
-	return true
-}
-
 func (p *proxyServer) markClosing() {
-	p.closingMu.Lock()
-	p.closing.Store(true)
-	p.closingMu.Unlock()
+	if !p.closing.Load() {
+		p.closingMu.Lock()
+		p.closing.Store(true)
+		p.closingMu.Unlock()
+	}
 }
 
 func (p *proxyServer) closeActiveTunnels() {
@@ -1028,6 +1486,7 @@ func (p *proxyServer) shutdown(ctx context.Context, httpsSrv *http.Server) {
 		_ = httpsSrv.Close()
 	}
 	p.waitTunnels(ctx)
+	p.closeActiveTunnels()
 }
 
 func stripHost(hostport string) string {
@@ -1044,6 +1503,9 @@ func stripHost(hostport string) string {
 
 func (p *proxyServer) isSelfHost(hostport string) bool {
 	host := stripHost(hostport)
+	if ip, err := netip.ParseAddr(host); err == nil {
+		host = ip.Unmap().String()
+	}
 	for _, d := range p.selfHosts {
 		if strings.EqualFold(host, d) {
 			return true
@@ -1053,9 +1515,13 @@ func (p *proxyServer) isSelfHost(hostport string) bool {
 }
 
 func normalizeConnectTarget(hostport string) (string, error) {
+	return normalizeTarget(hostport, "443")
+}
+
+func normalizeTarget(hostport, defaultPort string) (string, error) {
 	hostport = strings.TrimSpace(hostport)
-	if hostport == "" {
-		return "", errors.New("empty target")
+	if hostport == "" || strings.ContainsAny(hostport, " \t/@\\") {
+		return "", errors.New("invalid target")
 	}
 	host, port, err := net.SplitHostPort(hostport)
 	if err != nil {
@@ -1068,21 +1534,18 @@ func normalizeConnectTarget(hostport string) (string, error) {
 			if ipErr != nil || !ip.Is6() {
 				return "", errors.New("invalid ipv6 host")
 			}
-			return net.JoinHostPort(inner, "443"), nil
+			return net.JoinHostPort(inner, defaultPort), nil
 		}
 		if strings.Contains(hostport, ":") {
 			ip, ipErr := netip.ParseAddr(hostport)
 			if ipErr != nil || !ip.Is6() {
 				return "", errors.New("invalid host or port")
 			}
-			return net.JoinHostPort(hostport, "443"), nil
+			return net.JoinHostPort(hostport, defaultPort), nil
 		}
-		if strings.ContainsAny(hostport, " \t") {
-			return "", errors.New("invalid host")
-		}
-		return net.JoinHostPort(hostport, "443"), nil
+		return net.JoinHostPort(hostport, defaultPort), nil
 	}
-	if host == "" || port == "" || strings.ContainsAny(host, "[] \t") {
+	if host == "" || port == "" || strings.ContainsAny(host, "[]") {
 		return "", errors.New("invalid host or port")
 	}
 	p, err := strconv.ParseUint(port, 10, 16)
@@ -1092,33 +1555,72 @@ func normalizeConnectTarget(hostport string) (string, error) {
 	return net.JoinHostPort(host, strconv.FormatUint(p, 10)), nil
 }
 
-var blockedPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),       // RFC 1122 "this network" (routes to localhost on Linux)
-	netip.MustParsePrefix("100.64.0.0/10"),   // RFC 6598 CGNAT
-	netip.MustParsePrefix("192.0.0.0/24"),    // RFC 6890 IETF Protocol Assignments
-	netip.MustParsePrefix("192.0.2.0/24"),    // RFC 5737 TEST-NET-1
-	netip.MustParsePrefix("198.18.0.0/15"),   // RFC 2544 Benchmarking / SDN
-	netip.MustParsePrefix("198.51.100.0/24"), // RFC 5737 TEST-NET-2
-	netip.MustParsePrefix("203.0.113.0/24"),  // RFC 5737 TEST-NET-3
-	netip.MustParsePrefix("240.0.0.0/4"),     // RFC 1112 Reserved + Limited Broadcast
-	netip.MustParsePrefix("64:ff9b::/96"),    // RFC 6052 Well-Known NAT64
-	netip.MustParsePrefix("64:ff9b:1::/48"),  // RFC 8215 Local-Use NAT64
-	netip.MustParsePrefix("100::/64"),        // RFC 6666 Discard-Only
-	netip.MustParsePrefix("2001::/32"),       // RFC 4380 Teredo
-	netip.MustParsePrefix("2001:db8::/32"),   // RFC 3849 Documentation
-	netip.MustParsePrefix("2002::/16"),       // RFC 3056 6to4
-	netip.MustParsePrefix("fec0::/10"),       // RFC 3879 Deprecated IPv6 site-local
-	netip.MustParsePrefix("::ffff:0:0:0/96"), // RFC 2765 IPv4-translated
+func normalizeDomain(raw string) (string, error) {
+	target, err := normalizeTarget(raw, "443")
+	if err != nil {
+		return "", fmt.Errorf("invalid PROXY_DOMAINS entry %q", raw)
+	}
+	host, _, _ := net.SplitHostPort(target)
+	host = strings.ToLower(strings.TrimRight(host, "."))
+	if host == "" {
+		return "", fmt.Errorf("invalid PROXY_DOMAINS entry %q", raw)
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		host = ip.Unmap().String()
+	}
+	return host, nil
 }
+
+var (
+	globalUnicastV6 = netip.MustParsePrefix("2000::/3")
+
+	blockedV4Prefixes = []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/8"),       // RFC 1122 "this network" (routes to localhost on Linux)
+		netip.MustParsePrefix("100.64.0.0/10"),   // RFC 6598 CGNAT
+		netip.MustParsePrefix("192.0.0.0/24"),    // RFC 6890 IETF Protocol Assignments
+		netip.MustParsePrefix("192.0.2.0/24"),    // RFC 5737 TEST-NET-1
+		netip.MustParsePrefix("192.88.99.0/24"),  // RFC 7526 Deprecated 6to4 Relay Anycast
+		netip.MustParsePrefix("198.18.0.0/15"),   // RFC 2544 Benchmarking / SDN
+		netip.MustParsePrefix("198.51.100.0/24"), // RFC 5737 TEST-NET-2
+		netip.MustParsePrefix("203.0.113.0/24"),  // RFC 5737 TEST-NET-3
+		netip.MustParsePrefix("240.0.0.0/4"),     // RFC 1112 Reserved + Limited Broadcast
+	}
+
+	// Non-globally-reachable special prefixes inside 2000::/3; everything outside
+	// 2000::/3 (::/96, ::1, fc00::/7, fe80::/10, fec0::/10, 64:ff9b::, 100::/64,
+	// 5f00::/16, ff00::/8, etc.) is rejected upfront by !globalUnicastV6.Contains.
+	blockedV6Prefixes = []netip.Prefix{
+		netip.MustParsePrefix("2001::/32"),     // RFC 4380 Teredo
+		netip.MustParsePrefix("2001:2::/48"),   // RFC 5180 Benchmarking
+		netip.MustParsePrefix("2001:10::/28"),  // RFC 4843 ORCHID
+		netip.MustParsePrefix("2001:20::/28"),  // RFC 7343 ORCHIDv2
+		netip.MustParsePrefix("2001:db8::/32"), // RFC 3849 Documentation
+		netip.MustParsePrefix("2002::/16"),     // RFC 3056 6to4
+		netip.MustParsePrefix("3fff::/20"),     // RFC 9637 Documentation
+	}
+)
 
 func isBlockedTargetIP(ip netip.Addr) bool {
 	ip = ip.Unmap()
-	if !ip.IsValid() || ip.IsLoopback() || ip.IsPrivate() ||
-		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
-		ip.IsMulticast() || ip.IsUnspecified() {
+	if !ip.IsValid() {
 		return true
 	}
-	for _, pfx := range blockedPrefixes {
+	if ip.Is4() {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
+			ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+			return true
+		}
+		for _, pfx := range blockedV4Prefixes {
+			if pfx.Contains(ip) {
+				return true
+			}
+		}
+		return false
+	}
+	if !globalUnicastV6.Contains(ip) {
+		return true
+	}
+	for _, pfx := range blockedV6Prefixes {
 		if pfx.Contains(ip) {
 			return true
 		}
@@ -1136,10 +1638,27 @@ func safeDialControl(allowPrivate bool) func(network, address string, c syscall.
 			return err
 		}
 		if isBlockedTargetIP(ap.Addr()) {
-			return fmt.Errorf("blocked private/reserved target ip: %s", ap.Addr())
+			return blockedIPError{ip: ap.Addr()}
 		}
 		return nil
 	}
+}
+
+func ensureWritableDir(dir string) error {
+	if strings.TrimSpace(dir) == "" {
+		return errors.New("CERT_CACHE_DIR must not be empty")
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("init CERT_CACHE_DIR %q: %w", dir, err)
+	}
+	f, err := os.CreateTemp(dir, ".perm-check-*")
+	if err != nil {
+		return fmt.Errorf("CERT_CACHE_DIR %q is not writable: %w", dir, err)
+	}
+	name := f.Name()
+	_ = f.Close()
+	_ = os.Remove(name)
+	return nil
 }
 
 func newLogger(levelStr, format string, addSource bool, out io.Writer) (*slog.Logger, error) {
@@ -1242,58 +1761,81 @@ func parseEnvValue(v string) (string, error) {
 	return v, nil
 }
 
+type envReader struct {
+	err error
+}
+
+func (e *envReader) str(k, def string) string {
+	if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+		return v
+	}
+	return def
+}
+
+func (e *envReader) boolean(k string, def bool) bool {
+	if e.err != nil {
+		return false
+	}
+	v, err := boolEnv(k, def)
+	if err != nil {
+		e.err = fmt.Errorf("%s: %w", k, err)
+	}
+	return v
+}
+
+func (e *envReader) duration(k string, def time.Duration) time.Duration {
+	if e.err != nil {
+		return 0
+	}
+	if raw := strings.TrimSpace(os.Getenv(k)); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil {
+			e.err = fmt.Errorf("%s: %w", k, err)
+		}
+		return d
+	}
+	return def
+}
+
+func (e *envReader) integer(k string, def int) int {
+	if e.err != nil {
+		return 0
+	}
+	if raw := strings.TrimSpace(os.Getenv(k)); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil {
+			e.err = fmt.Errorf("%s: %w", k, err)
+		}
+		return n
+	}
+	return def
+}
+
 func loadConfig() (config, error) {
 	domains, err := parseDomains(os.Getenv("PROXY_DOMAINS"))
 	if err != nil {
 		return config{}, err
 	}
-	allowNoAuth, err := boolEnv("ALLOW_NO_AUTH", false)
-	if err != nil {
-		return config{}, fmt.Errorf("ALLOW_NO_AUTH: %w", err)
-	}
-	allowPrivateIPs, err := boolEnv("ALLOW_PRIVATE_IPS", false)
-	if err != nil {
-		return config{}, fmt.Errorf("ALLOW_PRIVATE_IPS: %w", err)
-	}
-	acmeStaging, err := boolEnv("ACME_STAGING", false)
-	if err != nil {
-		return config{}, fmt.Errorf("ACME_STAGING: %w", err)
-	}
-	logSource, err := boolEnv("LOG_SOURCE", false)
-	if err != nil {
-		return config{}, fmt.Errorf("LOG_SOURCE: %w", err)
-	}
-	dialTimeout, err := durationEnv("UPSTREAM_DIAL_TIMEOUT", 10*time.Second)
-	if err != nil {
-		return config{}, fmt.Errorf("UPSTREAM_DIAL_TIMEOUT: %w", err)
-	}
-	idleTimeout, err := durationEnv("TUNNEL_IDLE_TIMEOUT", 5*time.Minute)
-	if err != nil {
-		return config{}, fmt.Errorf("TUNNEL_IDLE_TIMEOUT: %w", err)
-	}
-	maxTunnels, err := intEnv("MAX_CONCURRENT_TUNNELS", 4096)
-	if err != nil {
-		return config{}, fmt.Errorf("MAX_CONCURRENT_TUNNELS: %w", err)
-	}
-
-	return config{
+	var env envReader
+	cfg := config{
 		Domains:              domains,
 		ProxyUser:            os.Getenv("PROXY_USER"),
 		ProxyPass:            os.Getenv("PROXY_PASS"),
-		AllowNoAuth:          allowNoAuth,
-		AllowPrivateIPs:      allowPrivateIPs,
+		AllowNoAuth:          env.boolean("ALLOW_NO_AUTH", false),
+		AllowPrivateIPs:      env.boolean("ALLOW_PRIVATE_IPS", false),
 		AcmeEmail:            strings.TrimSpace(os.Getenv("ACME_EMAIL")),
-		AcmeStaging:          acmeStaging,
-		CertCacheDir:         strEnv("CERT_CACHE_DIR", "./cert-cache"),
-		ListenHTTP:           strEnv("LISTEN_HTTP", ":80"),
-		ListenHTTPS:          strEnv("LISTEN_HTTPS", ":443"),
-		UpstreamDialTimeout:  dialTimeout,
-		TunnelIdleTimeout:    idleTimeout,
-		MaxConcurrentTunnels: maxTunnels,
-		LogLevel:             strEnv("LOG_LEVEL", "info"),
-		LogFormat:            strEnv("LOG_FORMAT", "text"),
-		LogSource:            logSource,
-	}, nil
+		AcmeStaging:          env.boolean("ACME_STAGING", false),
+		CertCacheDir:         env.str("CERT_CACHE_DIR", "./cert-cache"),
+		ListenHTTP:           env.str("LISTEN_HTTP", ":80"),
+		ListenHTTPS:          env.str("LISTEN_HTTPS", ":443"),
+		UpstreamDialTimeout:  env.duration("UPSTREAM_DIAL_TIMEOUT", 10*time.Second),
+		TunnelIdleTimeout:    env.duration("TUNNEL_IDLE_TIMEOUT", 5*time.Minute),
+		MaxConcurrentTunnels: env.integer("MAX_CONCURRENT_TUNNELS", 4096),
+		LogLevel:             env.str("LOG_LEVEL", "info"),
+		LogFormat:            env.str("LOG_FORMAT", "text"),
+		LogSource:            env.boolean("LOG_SOURCE", false),
+	}
+	return cfg, env.err
 }
 
 func (c config) validate() error {
@@ -1301,9 +1843,20 @@ func (c config) validate() error {
 		return errors.New("PROXY_DOMAINS is required (e.g. proxy.yourdomain.com)")
 	}
 	for _, d := range c.Domains {
-		h := stripHost(d)
-		if h == "" || strings.ContainsAny(h, " \t/") {
-			return fmt.Errorf("invalid PROXY_DOMAINS entry %q", d)
+		if _, err := normalizeDomain(d); err != nil {
+			return err
+		}
+	}
+	if c.AcmeEmail != "" {
+		local, domain, ok := strings.Cut(c.AcmeEmail, "@")
+		domain = strings.ToLower(strings.TrimRight(strings.TrimSpace(domain), "."))
+		if !ok || local == "" || domain == "" || strings.ContainsAny(c.AcmeEmail, " \t") {
+			return fmt.Errorf("invalid ACME_EMAIL %q", c.AcmeEmail)
+		}
+		if domain == "example.com" || strings.HasSuffix(domain, ".example.com") ||
+			domain == "example.org" || strings.HasSuffix(domain, ".example.org") ||
+			domain == "example.net" || strings.HasSuffix(domain, ".example.net") {
+			return fmt.Errorf("ACME_EMAIL %q uses reserved example domain; leave empty or set a real email", c.AcmeEmail)
 		}
 	}
 	if strings.Contains(c.ProxyUser, ":") {
@@ -1337,9 +1890,9 @@ func parseDomains(raw string) ([]string, error) {
 		if p == "" {
 			continue
 		}
-		h := strings.ToLower(stripHost(p))
-		if h == "" || strings.ContainsAny(h, " \t/") {
-			return nil, fmt.Errorf("invalid PROXY_DOMAINS entry %q", p)
+		h, err := normalizeDomain(p)
+		if err != nil {
+			return nil, err
 		}
 		if seen == nil {
 			seen = make(map[string]struct{})
@@ -1351,13 +1904,6 @@ func parseDomains(raw string) ([]string, error) {
 		out = append(out, h)
 	}
 	return out, nil
-}
-
-func strEnv(k, def string) string {
-	if v := strings.TrimSpace(os.Getenv(k)); v != "" {
-		return v
-	}
-	return def
 }
 
 func boolEnv(k string, def bool) (bool, error) {
@@ -1373,18 +1919,4 @@ func boolEnv(k string, def bool) (bool, error) {
 	default:
 		return false, fmt.Errorf("invalid boolean %q (expected true|false|1|0|yes|no|on|off)", v)
 	}
-}
-
-func durationEnv(k string, def time.Duration) (time.Duration, error) {
-	if v := strings.TrimSpace(os.Getenv(k)); v != "" {
-		return time.ParseDuration(v)
-	}
-	return def, nil
-}
-
-func intEnv(k string, def int) (int, error) {
-	if v := strings.TrimSpace(os.Getenv(k)); v != "" {
-		return strconv.Atoi(v)
-	}
-	return def, nil
 }
