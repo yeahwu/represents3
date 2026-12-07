@@ -1522,6 +1522,9 @@ func TestDialUpstreamSkipsIdenticalRedialAndSupportsFailover(t *testing.T) {
 	}, nil)
 	defer ps.transport.CloseIdleConnections()
 
+	// Disable MPTCP in this unit test so a single failed DialContext does not
+	// trigger Linux's automatic MPTCP -> plain-TCP socket fallback (2 Control calls).
+	ps.dialer.SetMultipathTCP(false)
 	ps.dialer.Control = func(_, _ string, _ syscall.RawConn) error {
 		dials.Add(1)
 		return nil
