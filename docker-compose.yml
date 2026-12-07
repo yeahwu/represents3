@@ -12,6 +12,7 @@ services:
     env_file:
       - .env
     environment:
+      # Change LISTEN_HTTP to "off" (and remove "80:8080" below) to disable HTTP-01.
       LISTEN_HTTP: ":8080"
       LISTEN_HTTPS: ":8443"
       CERT_CACHE_DIR: "/app/cert-cache"

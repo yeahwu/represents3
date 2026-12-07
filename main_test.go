@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -511,9 +512,14 @@ func TestNormalizeConnectTarget(t *testing.T) {
 		"user@example.com:443",
 		"example.com/path",
 		"[example.com]",
+		"[example.com]:443",
 		"[127.0.0.1]",
+		"[127.0.0.1]:443",
 		"[[2001:db8::1]]",
 		"[2001:db8::1",
+		"example.com?foo=1",
+		"example.com#frag",
+		"example.com:443?foo=1",
 	}
 	for _, in := range invalid {
 		if got, err := normalizeConnectTarget(in); err == nil {
@@ -1410,6 +1416,225 @@ func TestShutdownClosesHTTP1HijackedTunnel(t *testing.T) {
 	}
 	if len(ps.tunnelSem) != 0 {
 		t.Fatalf("expected all tunnel slots released after shutdown, got %d", len(ps.tunnelSem))
+	}
+}
+
+func TestUnsolicitedAndInvalid101NoConnectionLeak(t *testing.T) {
+	var openUpstreamConns atomic.Int32
+	rogueLn := startTCPListener(t, func(c net.Conn) {
+		openUpstreamConns.Add(1)
+		defer openUpstreamConns.Add(-1)
+
+		req, err := http.ReadRequest(bufio.NewReader(c))
+		if err != nil {
+			return
+		}
+		proto := "websocket"
+		if req.URL.Path == "/mismatch" {
+			proto = "bogus-proto"
+		}
+		_, _ = fmt.Fprintf(c, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: %s\r\n\r\n", proto)
+		_, _ = io.Copy(io.Discard, c)
+	})
+
+	for _, idleTimeout := range []time.Duration{0, 30 * time.Second} {
+		ps, proxySrv := startTestProxy(t, true, withConfig(func(c *config) {
+			c.TunnelIdleTimeout = idleTimeout
+			c.MaxConcurrentTunnels = 2
+		}))
+
+		// 1. Plain HTTP GET (no Upgrade header) receiving unsolicited 101 from upstream.
+		req, _ := http.NewRequest(http.MethodGet, proxySrv.URL+"/unsolicited", nil)
+		req.Host = rogueLn.Addr().String()
+		req.Header.Set("Proxy-Authorization", basicAuthHeader("alice", "s3cr#tPass"))
+		resp, err := proxySrv.Client().Do(req)
+		if err != nil {
+			t.Fatalf("unsolicited 101 request failed: %v", err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("expected 502 for unsolicited 101, got %d", resp.StatusCode)
+		}
+
+		// 2. HTTP/1.1 Upgrade request receiving mismatched protocol in 101 response.
+		conn, err := tls.Dial("tcp", proxySrv.Listener.Addr().String(), &tls.Config{
+			InsecureSkipVerify: true,
+			NextProtos:         []string{"http/1.1"},
+		})
+		if err != nil {
+			t.Fatalf("tls dial proxy: %v", err)
+		}
+		_, _ = fmt.Fprintf(conn,
+			"GET http://%s/mismatch HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: %s\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+			rogueLn.Addr().String(), rogueLn.Addr().String(), basicAuthHeader("alice", "s3cr#tPass"),
+		)
+		upResp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		_ = conn.Close()
+		if err != nil {
+			t.Fatalf("read mismatch upgrade response: %v", err)
+		}
+		upResp.Body.Close()
+		if upResp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("expected 502 for mismatched 101 Upgrade protocol, got %d", upResp.StatusCode)
+		}
+
+		// 3. Synthetic HTTP/2 request carrying HTTP/1.1 Upgrade headers is rejected upfront.
+		rec := httptest.NewRecorder()
+		h2Req := httptest.NewRequest(http.MethodGet, "https://proxy.test.local/ws", nil)
+		h2Req.Proto, h2Req.ProtoMajor, h2Req.ProtoMinor = "HTTP/2.0", 2, 0
+		h2Req.URL.Scheme, h2Req.URL.Host = "", ""
+		h2Req.Host = rogueLn.Addr().String()
+		h2Req.Header.Set("Proxy-Authorization", basicAuthHeader("alice", "s3cr#tPass"))
+		h2Req.Header.Set("Connection", "Upgrade")
+		h2Req.Header.Set("Upgrade", "websocket")
+		ps.handle(rec, h2Req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for Upgrade over HTTP/2, got %d", rec.Code)
+		}
+
+		deadline := time.Now().Add(time.Second)
+		for openUpstreamConns.Load() > 0 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if got := openUpstreamConns.Load(); got != 0 {
+			t.Fatalf("leaked %d upstream connection(s) on failed 101 (idleTimeout=%v)", got, idleTimeout)
+		}
+		if len(ps.tunnelSem) != 0 {
+			t.Fatalf("expected 0 held tunnel slots, got %d", len(ps.tunnelSem))
+		}
+	}
+}
+
+func TestDialUpstreamSkipsIdenticalRedialAndSupportsFailover(t *testing.T) {
+	ln1 := startTCPListener(t, func(c net.Conn) { _, _ = c.Write([]byte("v1")) })
+	port := ln1.Addr().(*net.TCPAddr).Port
+
+	var (
+		lookups atomic.Int32
+		dials   atomic.Int32
+	)
+	ps := newProxyServer(config{
+		Domains:              []string{"proxy.test.local"},
+		AllowNoAuth:          true,
+		AllowPrivateIPs:      true,
+		UpstreamDialTimeout:  500 * time.Millisecond,
+		MaxConcurrentTunnels: 16,
+	}, nil)
+	defer ps.transport.CloseIdleConnections()
+
+	ps.dialer.Control = func(_, _ string, _ syscall.RawConn) error {
+		dials.Add(1)
+		return nil
+	}
+	ps.dns = newDNSCache(func(ctx context.Context, host string) ([]netip.Addr, error) {
+		lookups.Add(1)
+		return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+	})
+
+	target := fmt.Sprintf("same-ip.example.test:%d", port)
+	c, err := ps.dialUpstream(context.Background(), "tcp", target)
+	if err != nil {
+		t.Fatalf("initial dial failed: %v", err)
+	}
+	_ = c.Close()
+
+	// Close upstream listener; DNS still returns identical [127.0.0.1], so dialUpstream
+	// must invalidate & re-query DNS once without re-dialing the identical dead IP.
+	_ = ln1.Close()
+	dials.Store(0)
+	if _, err := ps.dialUpstream(context.Background(), "tcp", target); err == nil {
+		t.Fatal("expected dial error after closing listener")
+	}
+	if got := lookups.Load(); got != 2 {
+		t.Fatalf("expected 2 DNS lookups after cache invalidation, got %d", got)
+	}
+	if got := dials.Load(); got != 1 {
+		t.Fatalf("expected 1 dial attempt (skip duplicate re-dial of identical IP), got %d", got)
+	}
+}
+
+func TestCanonicalHTTPHostAndMalformedAuthority(t *testing.T) {
+	httpHost, target, err := canonicalHTTPHost("2001:4860:4860::8888")
+	if err != nil || httpHost != "[2001:4860:4860::8888]" || target != "[2001:4860:4860::8888]:80" {
+		t.Fatalf("canonicalHTTPHost bare IPv6 = (%q, %q, %v)", httpHost, target, err)
+	}
+
+	ps, proxySrv := startTestProxy(t, true)
+	for _, badHost := range []string{"[example.com]:80", "[127.0.0.1]:80"} {
+		req, _ := http.NewRequest(http.MethodGet, proxySrv.URL+"/check", nil)
+		req.Host = badHost
+		req.Header.Set("Proxy-Authorization", basicAuthHeader("alice", "s3cr#tPass"))
+		resp, err := proxySrv.Client().Do(req)
+		if err != nil {
+			t.Fatalf("request (%s) failed: %v", badHost, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 for malformed Host %q, got %d", badHost, resp.StatusCode)
+		}
+	}
+
+	for _, badHost := range []string{"example.com?leak=1", "example.com#frag"} {
+		rec := httptest.NewRecorder()
+		h2Req := httptest.NewRequest(http.MethodGet, "https://proxy.test.local/check", nil)
+		h2Req.Proto, h2Req.ProtoMajor, h2Req.ProtoMinor = "HTTP/2.0", 2, 0
+		h2Req.URL.Scheme, h2Req.URL.Host = "", ""
+		h2Req.Host = badHost
+		h2Req.Header.Set("Proxy-Authorization", basicAuthHeader("alice", "s3cr#tPass"))
+		ps.handle(rec, h2Req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for malformed H2 authority %q, got %d", badHost, rec.Code)
+		}
+	}
+}
+
+func TestSmallTunnelIdleTimeoutKeepsActiveStreamAlive(t *testing.T) {
+	ln := startTCPListener(t, func(c net.Conn) {
+		buf := make([]byte, 32)
+		for {
+			n, err := c.Read(buf)
+			if n > 0 {
+				if _, werr := c.Write(buf[:n]); werr != nil {
+					return
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	})
+
+	// 25ms is smaller than the default 50ms activityGranularity.
+	_, srv := startTestProxy(t, true, withConfig(func(c *config) {
+		c.TunnelIdleTimeout = 25 * time.Millisecond
+		c.MaxConcurrentTunnels = 4
+	}))
+
+	cc := dialH2ClientConn(t, srv.Listener.Addr().String(), nil)
+	pr, pw := io.Pipe()
+	resp, err := cc.RoundTrip(&http.Request{
+		Method: http.MethodConnect,
+		URL:    &url.URL{Scheme: "https", Host: ln.Addr().String()},
+		Host:   ln.Addr().String(),
+		Header: http.Header{"Proxy-Authorization": []string{basicAuthHeader("alice", "s3cr#tPass")}},
+		Body:   pr,
+	})
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT failed: err=%v resp=%v", err, resp)
+	}
+	defer resp.Body.Close()
+
+	go func() {
+		for i := 0; i < 16; i++ {
+			_, _ = pw.Write([]byte("x"))
+			time.Sleep(5 * time.Millisecond)
+		}
+		_ = pw.Close()
+	}()
+
+	got, err := io.ReadAll(resp.Body)
+	if err != nil || len(got) != 16 {
+		t.Fatalf("active tunnel killed prematurely under 25ms idle timeout: len=%d err=%v", len(got), err)
 	}
 }
 
