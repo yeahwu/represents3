@@ -1,13 +1,14 @@
 BINARY ?= represents3
 DOCKER_IMAGE ?= represents3:latest
 GO ?= go
+CGO_CC := $(shell command -v "$$($(GO) env CC)" 2>/dev/null)
 
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
 BUILD_TIME ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 LDFLAGS := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.buildTime=$(BUILD_TIME)
 
-.PHONY: tidy fmt vet test build run clean docker-build docker-up docker-down service-install service-enable service-start service-status
+.PHONY: tidy fmt vet test test-race build run clean docker-build docker-up docker-down service-install service-enable service-start service-status
 
 tidy:
 	$(GO) mod tidy
@@ -19,10 +20,17 @@ vet:
 	$(GO) vet ./...
 
 test: vet
-	$(GO) test -race -v ./...
+ifneq ($(CGO_CC),)
+	CGO_ENABLED=1 $(GO) test -race -v ./...
+else
+	CGO_ENABLED=0 $(GO) test -v ./...
+endif
+
+test-race: vet
+	CGO_ENABLED=1 $(GO) test -race -v ./...
 
 build:
-	$(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BINARY) .
+	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BINARY) .
 
 run:
 	$(GO) run .

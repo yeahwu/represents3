@@ -196,11 +196,14 @@ check_ports() {
 }
 
 ensure_service_user_and_dirs() {
+    if ! getent group "$SERVICE_USER" &>/dev/null && ! grep -q "^${SERVICE_USER}:" /etc/group 2>/dev/null; then
+        groupadd --system "$SERVICE_USER"
+    fi
     if ! id -u "$SERVICE_USER" &>/dev/null; then
         local nologin_shell="/usr/sbin/nologin"
         [[ -x "$nologin_shell" ]] || nologin_shell="/sbin/nologin"
         [[ -x "$nologin_shell" ]] || nologin_shell="/bin/false"
-        useradd --system --no-create-home --shell "$nologin_shell" "$SERVICE_USER"
+        useradd --system --gid "$SERVICE_USER" --no-create-home --shell "$nologin_shell" "$SERVICE_USER"
         info "Created dedicated system user: ${SERVICE_USER}"
     fi
 
@@ -310,7 +313,7 @@ download_and_install() {
     if curl -fsSL -o "$tmp_sums" "$sums_url" 2>/dev/null && [[ -s "$tmp_sums" ]]; then
         if command -v sha256sum &>/dev/null; then
             info "Verifying SHA-256 checksum..."
-            if ! (cd "$TMP_DIR" && grep -F " ${asset_name}" SHA256SUMS.txt | sha256sum -c - --status); then
+            if ! (cd "$TMP_DIR" && awk -v f="$asset_name" '$2 == f || $2 == "*" f { print; found=1 } END { exit !found }' SHA256SUMS.txt | sha256sum -c - --status); then
                 error "SHA-256 verification of the binary failed; installation aborted!"
                 exit 1
             fi
@@ -516,7 +519,6 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=${DATA_DIR}
 
 StandardOutput=journal
 StandardError=journal
@@ -545,8 +547,36 @@ install_service() {
 }
 
 # ===================== Status information =====================
+urlencode() {
+    local LC_ALL=C s="$1" i c
+    for (( i = 0; i < ${#s}; i++ )); do
+        c="${s:i:1}"
+        case "$c" in
+            [A-Za-z0-9.~_-]) printf '%s' "$c" ;;
+            *) printf '%%%02X' "'$c" ;;
+        esac
+    done
+}
+
+escape_dquote() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    printf '%s' "$s"
+}
+
+quote_csv_field() {
+    local s="$1"
+    if [[ "$s" =~ [,\"[:space:]] ]]; then
+        printf '"%s"' "$(escape_dquote "$s")"
+    else
+        printf '%s' "$s"
+    fi
+}
+
 show_info() {
     local ver domain primary_domain proxy_user proxy_pass listen_https listen_http port tag
+    local url_user url_pass yaml_user yaml_pass csv_user csv_pass
 
     ver=$(get_installed_version)
     domain=$(get_env_val "PROXY_DOMAINS")
@@ -558,6 +588,13 @@ show_info() {
     port=$(extract_port "${listen_https:-:443}")
     port="${port:-443}"
     tag=$(set +o pipefail; LC_ALL=C tr -dc 'a-z0-9' </dev/urandom | head -c 6)
+
+    url_user=$(urlencode "$proxy_user")
+    url_pass=$(urlencode "$proxy_pass")
+    yaml_user=$(escape_dquote "$proxy_user")
+    yaml_pass=$(escape_dquote "$proxy_pass")
+    csv_user=$(quote_csv_field "$proxy_user")
+    csv_pass=$(quote_csv_field "$proxy_pass")
 
     echo ""
     echo -e "${CYAN}================================================${PLAIN}"
@@ -572,16 +609,16 @@ show_info() {
     echo -e "  Password:     ${GREEN}${proxy_pass}${PLAIN}"
     echo ""
     echo -e "  ${YELLOW}Quantumult X node config:${PLAIN}"
-    echo -e "  http=${primary_domain}:${port}, username=${proxy_user}, password=${proxy_pass}, over-tls=true, tls-verification=true, tls-host=${primary_domain}, udp-relay=false, tls13=true, tag=${tag}"
+    echo -e "  http=${primary_domain}:${port}, username=${csv_user}, password=${csv_pass}, over-tls=true, tls-verification=true, tls-host=${primary_domain}, udp-relay=false, tls13=true, tag=${tag}"
     echo ""
     echo -e "  ${YELLOW}Surge / Loon node config:${PLAIN}"
-    echo -e "  ${tag} = https, ${primary_domain}, ${port}, ${proxy_user}, ${proxy_pass}, sni=${primary_domain}, tls13=true"
+    echo -e "  ${tag} = https, ${primary_domain}, ${port}, ${csv_user}, ${csv_pass}, sni=${primary_domain}, tls13=true"
     echo ""
     echo -e "  ${YELLOW}Clash / Mihomo node config:${PLAIN}"
-    echo -e "  - { name: \"${tag}\", type: http, server: \"${primary_domain}\", port: ${port}, username: \"${proxy_user}\", password: \"${proxy_pass}\", tls: true, sni: \"${primary_domain}\" }"
+    echo -e "  - { name: \"${tag}\", type: http, server: \"${primary_domain}\", port: ${port}, username: \"${yaml_user}\", password: \"${yaml_pass}\", tls: true, sni: \"${primary_domain}\" }"
     echo ""
     echo -e "  ${YELLOW}Command-line HTTP/2 connectivity test:${PLAIN}"
-    echo -e "  curl -I --proxy-http2 -x https://${proxy_user}:${proxy_pass}@${primary_domain}:${port} https://www.cloudflare.com"
+    echo -e "  curl -I --proxy-http2 -x 'https://${url_user}:${url_pass}@${primary_domain}:${port}' https://www.cloudflare.com"
     echo ""
     echo -e "  ${YELLOW}Common management commands:${PLAIN}"
     echo -e "  systemctl status  ${SERVICE_NAME}      # Check status"
@@ -612,6 +649,9 @@ uninstall() {
         rm -rf "$DATA_DIR"
         if id -u "$SERVICE_USER" &>/dev/null; then
             userdel "$SERVICE_USER" 2>/dev/null || true
+        fi
+        if getent group "$SERVICE_USER" &>/dev/null; then
+            groupdel "$SERVICE_USER" 2>/dev/null || true
         fi
         info "Config file, certificate cache and system user deleted"
     else
