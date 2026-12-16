@@ -787,10 +787,8 @@ func newProxyServer(cfg config, httpErrLog *log.Logger) *proxyServer {
 			pr.Out.Host = pr.In.Host
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			var state *httpReqState
-			if r != nil {
-				state, _ = r.Context().Value(httpReqStateCtxKey{}).(*httpReqState)
-			}
+			// ReverseProxy always passes the (non-nil) outbound request here.
+			state, _ := r.Context().Value(httpReqStateCtxKey{}).(*httpReqState)
 			if state != nil && state.upgradeConn != nil && state.upgradeConn.isHijacked() {
 				return
 			}
@@ -803,12 +801,9 @@ func newProxyServer(cfg config, httpErrLog *log.Logger) *proxyServer {
 					return
 				}
 			}
-			target := ""
-			if r != nil {
-				target = r.URL.Host
-				if target == "" {
-					target = r.Host
-				}
+			target := r.URL.Host
+			if target == "" {
+				target = r.Host
 			}
 			slog.Warn("HTTP upstream error",
 				"proto", r.Proto, "client", r.RemoteAddr,
