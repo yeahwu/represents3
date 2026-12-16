@@ -1841,9 +1841,14 @@ func (p *proxyServer) shutdown(ctx context.Context, httpsSrv *http.Server) {
 	srvCtx, srvCancel := context.WithCancel(context.Background())
 	defer srvCancel()
 
-	srvDone := make(chan error, 1)
+	// srvDone is closed (not sent on) so both the allDone waiter and the
+	// forced-close path below can observe completion; srvErr is written
+	// before close, so reads after <-srvDone are synchronized.
+	var srvErr error
+	srvDone := make(chan struct{})
 	go func() {
-		srvDone <- httpsSrv.Shutdown(srvCtx)
+		srvErr = httpsSrv.Shutdown(srvCtx)
+		close(srvDone)
 	}()
 
 	tunnelsDone := make(chan struct{})
@@ -1853,10 +1858,9 @@ func (p *proxyServer) shutdown(ctx context.Context, httpsSrv *http.Server) {
 	}()
 
 	allDone := make(chan struct{})
-	var srvErr error
 	go func() {
 		<-tunnelsDone
-		srvErr = <-srvDone
+		<-srvDone
 		close(allDone)
 	}()
 

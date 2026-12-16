@@ -1476,6 +1476,52 @@ func TestShutdownClosesHTTP1HijackedTunnel(t *testing.T) {
 	}
 }
 
+// Regression: when no tunnels are active but the HTTPS server's graceful
+// Shutdown outlives ctx + tunnelForceCloseGrace, the forced-close path must
+// still return instead of competing with the allDone waiter for Shutdown's result.
+func TestShutdownForcedCloseReturnsWhenServerStalls(t *testing.T) {
+	block := make(chan struct{})
+	entered := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(entered)
+		<-block // ignores cancellation, so graceful Shutdown can never finish on its own
+	}))
+	defer srv.Close()
+	defer close(block)
+
+	ps := newProxyServer(config{UpstreamDialTimeout: time.Second, MaxConcurrentTunnels: 4}, nil)
+
+	go func() {
+		resp, err := srv.Client().Get(srv.URL)
+		if err == nil {
+			resp.Body.Close()
+		}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("stalled request never reached handler")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	done := make(chan struct{})
+	go func() {
+		ps.shutdown(ctx, srv.Config)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(tunnelForceCloseGrace + 3*time.Second):
+		t.Fatal("shutdown hung in forced-close path while HTTPS server Shutdown was stalled")
+	}
+	if ps.forceCtx.Err() == nil {
+		t.Fatal("expected forceCtx to be cancelled after shutdown timeout")
+	}
+}
+
 func TestUnsolicitedAndInvalid101NoConnectionLeak(t *testing.T) {
 	var openUpstreamConns atomic.Int32
 	rogueLn := startTCPListener(t, func(c net.Conn) {
