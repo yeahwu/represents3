@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -630,6 +631,9 @@ func TestLoadEnvFileAndValidation(t *testing.T) {
 		`TEST_ENV_QUOTED="value with # and spaces"`,
 		"TEST_ENV_SINGLE='literal $HOME #1'",
 		"TEST_ENV_OVERRIDE=from_file",
+		"TEST_ENV_DUP=first",
+		"TEST_ENV_DUP=second",
+		"TEST_ENV_OVERRIDE=from_file_again",
 	}, "\n")
 
 	if err := os.WriteFile(envPath, []byte(content), 0o600); err != nil {
@@ -638,7 +642,7 @@ func TestLoadEnvFileAndValidation(t *testing.T) {
 
 	t.Setenv("TEST_ENV_OVERRIDE", "from_process")
 	t.Cleanup(func() {
-		for _, k := range []string{"TEST_ENV_DOMAIN", "TEST_ENV_PASS", "TEST_ENV_QUOTED", "TEST_ENV_SINGLE"} {
+		for _, k := range []string{"TEST_ENV_DOMAIN", "TEST_ENV_PASS", "TEST_ENV_QUOTED", "TEST_ENV_SINGLE", "TEST_ENV_DUP"} {
 			_ = os.Unsetenv(k)
 		}
 	})
@@ -661,6 +665,9 @@ func TestLoadEnvFileAndValidation(t *testing.T) {
 	}
 	if got := os.Getenv("TEST_ENV_OVERRIDE"); got != "from_process" {
 		t.Errorf("expected process env precedence, got %q", got)
+	}
+	if got := os.Getenv("TEST_ENV_DUP"); got != "second" {
+		t.Errorf("expected last definition in file to win, got %q", got)
 	}
 
 	cfg := config{
@@ -708,7 +715,8 @@ func TestConfigStrictValidation(t *testing.T) {
 		}
 	})
 
-	t.Run("parseDomains normalizes and rejects URLs or malformed entries", func(t *testing.T) {
+	parseDomains := func(raw string) ([]string, error) { return normalizeDomainSlice(strings.Split(raw, ",")) }
+	t.Run("normalizeDomainSlice normalizes and rejects URLs or malformed entries", func(t *testing.T) {
 		got, err := parseDomains("Proxy.Example.Com., proxy.example.com:443, sub.example.com")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
@@ -1782,20 +1790,19 @@ func BenchmarkCheckAuthParallelWithActiveScanners(b *testing.B) {
 	}, nil)
 	ps.authGuard.recordFailure("198.51.100.99:44444", time.Now())
 
+	hdr := basicAuthHeader("alice", "s3cr#tPass-long-password-1234567890")
 	req := &http.Request{
 		Method:     http.MethodConnect,
 		Host:       "example.com:443",
 		RemoteAddr: "203.0.113.10:52000",
-		Header: http.Header{
-			"Proxy-Authorization": []string{basicAuthHeader("alice", "s3cr#tPass-long-password-1234567890")},
-		},
+		Header:     http.Header{"Proxy-Authorization": []string{hdr}},
 	}
 
 	b.ReportAllocs()
 	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
-			if !ps.checkAuth(nil, req) {
+			if !ps.checkAuth(nil, req, hdr) {
 				b.Fatal("expected checkAuth true")
 			}
 		}
@@ -1814,7 +1821,7 @@ func BenchmarkCopyStream64K(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		r.Reset(payload)
-		if _, err := copyStream(io.Discard, &r, &act, true); err != nil {
+		if _, err := copyStream(io.Discard, &r, &act.up); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -2004,8 +2011,7 @@ func TestAntiProbingAndBrowserPreflightCompatibility(t *testing.T) {
 func TestSelfPublicIPAndDNSRebindingBlocked(t *testing.T) {
 	ps, proxySrv := startTestProxy(t, false)
 	fakePublicSelfIP := netip.MustParseAddr("1.1.1.2")
-	ps.selfIPs = append(ps.selfIPs, fakePublicSelfIP)
-	ps.dialer.Control = safeDialControl(false, ps.selfIPs)
+	ps.selfIPs = append(ps.selfIPs, fakePublicSelfIP) // read by ps.dialControl at dial time
 	ps.dns = newDNSCache(func(ctx context.Context, host string) ([]netip.Addr, error) {
 		return []netip.Addr{fakePublicSelfIP}, nil
 	})
@@ -2537,5 +2543,58 @@ func TestCachedSlowDialKeepsFullTimeoutAndDualStackPromotion(t *testing.T) {
 	promoted, _, _ := cache.lookup(context.Background(), "interleave.example.test", time.Second)
 	if promoted[0] != netip.MustParseAddr("1.0.0.1") || !promoted[1].Is6() {
 		t.Fatalf("expected promoted v4 followed by opposite-family v6 at [1], got %v", promoted)
+	}
+}
+
+func TestHTTPErrorLogDemotesHandshakeNoise(t *testing.T) {
+	for msg, want := range map[string]slog.Level{
+		"http: TLS handshake error from 198.51.100.7:4242: EOF":                                                     slog.LevelDebug,
+		"http: TLS handshake error from 198.51.100.7:4242: acme/autocert: missing server name":                      slog.LevelDebug,
+		`http: TLS handshake error from 198.51.100.7:4242: acme/autocert: host "x" not configured in HostWhitelist`: slog.LevelDebug,
+		"http: TLS handshake error from 198.51.100.7:4242: client sent an HTTP request to an HTTPS server":          slog.LevelDebug,
+		`http: TLS handshake error from 198.51.100.7:4242: 429 urn:ietf:params:acme:error:rateLimited: too many`:    slog.LevelWarn,
+		`http: TLS handshake error from 198.51.100.7:4242: acme/autocert: unable to satisfy "u" for domain "d"`:     slog.LevelWarn,
+		"httputil: ReverseProxy read error during body copy: unexpected EOF":                                        slog.LevelWarn,
+	} {
+		if got := httpErrorLogLevel(msg); got != want {
+			t.Errorf("httpErrorLogLevel(%q) = %v, want %v", msg, got, want)
+		}
+	}
+
+	var buf bytes.Buffer
+	l := newHTTPErrorLog(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	l.Printf("http: TLS handshake error from 198.51.100.7:4242: EOF")
+	if buf.Len() != 0 {
+		t.Fatalf("expected handshake noise to be hidden at info level, got %q", buf.String())
+	}
+	l.Printf("http: superfluous response.WriteHeader call")
+	if out := buf.String(); !strings.Contains(out, "level=WARN") || !strings.Contains(out, "superfluous") {
+		t.Fatalf("expected other server errors at warn, got %q", out)
+	}
+}
+
+func TestDNSCacheRefreshDoesNotEvictWhenFull(t *testing.T) {
+	c := newDNSCache(func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+	})
+	now := time.Now()
+	for i := range dnsCacheMaxEntries {
+		c.entries[fmt.Sprintf("h%d.example", i)] = dnsEntry{
+			addrs:     []netip.Addr{netip.MustParseAddr("93.184.216.34")},
+			freshAt:   now.Add(time.Hour),
+			expiresAt: now.Add(time.Hour),
+		}
+	}
+	if _, err := c.refresh(context.Background(), "h0.example", time.Second); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	if len(c.entries) != dnsCacheMaxEntries {
+		t.Fatalf("refreshing a cached key evicted another entry: have %d entries", len(c.entries))
+	}
+	if _, err := c.refresh(context.Background(), "new.example", time.Second); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	if _, ok := c.entries["new.example"]; !ok || len(c.entries) != dnsCacheMaxEntries {
+		t.Fatalf("expected new key inserted at capacity, have %d entries", len(c.entries))
 	}
 }

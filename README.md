@@ -16,7 +16,7 @@ A lightweight, high-performance HTTPS forward proxy written in Go, supporting bo
 ./represents3 --config /etc/represents3/env
 ```
 
-Process environment variables take precedence over values defined in `--config`.
+Process environment variables take precedence over values defined in `--config`; within the file, the last definition of a key wins.
 
 ## Configuration Variables
 
@@ -40,7 +40,7 @@ cp .env.example .env
 | `UPSTREAM_DIAL_TIMEOUT` | `10s` | Upstream TCP dial timeout |
 | `TUNNEL_IDLE_TIMEOUT` | `5m` | Bidirectional tunnel idle timeout (`0` to disable) |
 | `MAX_CONCURRENT_TUNNELS` | `4096` | Maximum concurrent active proxy tunnels and HTTP streams |
-| `LOG_LEVEL` | `info` | Log level (`debug` \| `info` \| `warn` \| `error`) |
+| `LOG_LEVEL` | `info` | Log level (`debug` \| `info` \| `warn` \| `error`); routine TLS handshake failures from scanners are logged at `debug` |
 | `LOG_FORMAT` | `text` | Log format (`text` \| `json`) |
 | `LOG_SOURCE` | `false` | Include source file and line in logs |
 
