@@ -43,12 +43,12 @@ const (
 	halfCloseDrainTimeout = 10 * time.Second
 	tunnelForceCloseGrace = 3 * time.Second
 	happyEyeballsDelay    = 250 * time.Millisecond
-	h2HandlerBufSize      = 4 << 10 // matches net/http HTTP/2 responseWriter bufio size
+	h2HandlerBufSize      = 4 << 10
 
 	h2MaxConcurrentStreams = 1024
 	h2MaxReadFrameSize     = 256 * 1024
-	h2StreamRecvWindow     = 4 << 20  // 4 MiB per stream (~160 Mbps @ 200ms RTT)
-	h2ConnRecvWindow       = 16 << 20 // 16 MiB per server connection (~640 Mbps @ 200ms RTT)
+	h2StreamRecvWindow     = 4 << 20
+	h2ConnRecvWindow       = 16 << 20
 
 	authFailWindow        = 1 * time.Minute
 	authBlockPenalty      = 3 * time.Minute
@@ -526,8 +526,6 @@ func (c *dnsCache) resolve(host, key string, timeout time.Duration, call *dnsCal
 	close(call.done)
 }
 
-// evictIfFullLocked makes room before key is inserted; refreshing a key that is
-// already cached does not grow the map, so it never evicts anything.
 func (c *dnsCache) evictIfFullLocked(key string, now time.Time) {
 	if _, exists := c.entries[key]; exists || len(c.entries) < dnsCacheMaxEntries {
 		return
@@ -693,7 +691,7 @@ func main() {
 		slog.Error("server fatal error", "error", err)
 		exitCode = 1
 	case <-ctx.Done():
-		stop() // restore default signal handling: a second signal exits immediately
+		stop()
 		slog.Info("received shutdown signal")
 	}
 
@@ -725,10 +723,6 @@ func fatal(msg string, args ...any) {
 	os.Exit(1)
 }
 
-// newHTTPErrorLog routes net/http's internal error log through slog. TLS
-// handshake failures from scanners and broken clients (EOF, resets, missing or
-// unknown SNI, plain HTTP on the TLS port) are routine on a public listener and
-// go to debug; certificate issuance failures stay at warn.
 func newHTTPErrorLog(h slog.Handler) *log.Logger {
 	return log.New(httpErrorLogWriter{h}, "", 0)
 }
@@ -790,9 +784,6 @@ func appendSelfIP(dst []netip.Addr, raw net.IP) []netip.Addr {
 	return dst
 }
 
-// resolveDomainSelfIPs adds the public addresses PROXY_DOMAINS resolve to, so
-// tunnels back to this proxy via its public IP are refused. It must run before
-// the server starts serving: dialControl reads selfIPs without locking.
 func (p *proxyServer) resolveDomainSelfIPs(timeout time.Duration) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -827,7 +818,6 @@ func newProxyServer(cfg config, httpErrLog *log.Logger) *proxyServer {
 		forceCancel:     forceCancel,
 	}
 	if !cfg.AllowPrivateIPs {
-		// Final SSRF gate on the resolved socket address, whatever path picked it.
 		ps.dialer.Control = ps.dialControl
 	}
 
@@ -855,13 +845,10 @@ func newProxyServer(cfg config, httpErrLog *log.Logger) *proxyServer {
 			if pr.Out.URL.Path == "" && pr.Out.URL.Opaque == "" {
 				pr.Out.URL.Path = "/"
 			}
-			// ReverseProxy drops unparsable query params (e.g. ';') before Rewrite;
-			// a forward proxy must pass the query through untouched.
 			pr.Out.URL.RawQuery = pr.In.URL.RawQuery
 			pr.Out.Host = pr.In.Host
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			// ReverseProxy always passes a non-nil request carrying handleHTTP's state.
 			state := reqState(r)
 			if state != nil && state.upgradeConn != nil && state.upgradeConn.isHijacked() {
 				return
@@ -886,7 +873,7 @@ func newProxyServer(cfg config, httpErrLog *log.Logger) *proxyServer {
 			http.Error(w, "upstream request failed", http.StatusBadGateway)
 		},
 		ModifyResponse: func(resp *http.Response) error {
-			r := resp.Request // always set by http.Transport
+			r := resp.Request
 			state := reqState(r)
 			if resp.StatusCode == http.StatusSwitchingProtocols {
 				if state == nil || !state.isUpgrade || !isUpgradeRequest(resp.Header) ||
@@ -963,7 +950,7 @@ func (p *proxyServer) dialControl(_, address string, _ syscall.RawConn) error {
 }
 
 func (p *proxyServer) dialUpstream(parentCtx context.Context, network, address string) (net.Conn, error) {
-	timeout := p.dialTimeout // validated > 0
+	timeout := p.dialTimeout
 	ctx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
 
@@ -1248,8 +1235,6 @@ func (p *proxyServer) isProxyRequest(r *http.Request, hasAuthHdr bool) bool {
 	if hasAuthHdr {
 		return true
 	}
-	// Unauthenticated preflight (and ALLOW_NO_AUTH camouflage): only accept well-formed
-	// external proxy targets while returning 404 to self-loop, IP/vhost, SSRF, and malformed probes.
 	return p.validProxyTarget(r, true)
 }
 
@@ -1287,8 +1272,6 @@ func connectAuthority(r *http.Request) string {
 	return r.Host
 }
 
-// parseHTTPProxyTarget extracts the upstream of a plain-HTTP proxy request; the
-// error text is safe to return to the client with 400 Bad Request.
 func parseHTTPProxyTarget(r *http.Request) (httpHost, target string, err error) {
 	if r.URL == nil {
 		return "", "", errors.New("bad proxy request")
@@ -1734,8 +1717,6 @@ func (c *idleRWC) Write(p []byte) (int, error) { return c.act.up.writeTo(c.rwc, 
 func (c *idleRWC) CloseWrite() error           { closeWrite(c.rwc); return nil }
 func (c *idleRWC) Close() error                { c.stopIdle(); return c.rwc.Close() }
 
-// h2FlushWriter flushes after every write that the HTTP/2 handler buffer would
-// otherwise hold back; larger writes bypass that buffer and go out directly.
 type h2FlushWriter struct {
 	w  http.ResponseWriter
 	rc *http.ResponseController
@@ -1749,8 +1730,6 @@ func (fw h2FlushWriter) Write(p []byte) (int, error) {
 	return n, fw.rc.Flush()
 }
 
-// activitySlot tracks directional I/O progress without clock syscalls:
-// bit 0 is 1 while a Write call is in-flight, and bits 1..63 increment by 2 on completed I/O.
 type activitySlot struct {
 	v atomic.Uint64
 	_ [56]byte
@@ -1831,8 +1810,6 @@ func (a *tunnelActivity) startWatchdog(idleTimeout time.Duration, onTimeout func
 	}
 }
 
-// copyStream copies src to dst through a pooled buffer, recording progress on
-// slot (nil when idle tracking is off). EOF from src is a clean finish.
 func copyStream(dst io.Writer, src io.Reader, slot *activitySlot) (int64, error) {
 	bp := copyBufPool.Get().(*[]byte)
 	defer copyBufPool.Put(bp)
@@ -1866,8 +1843,6 @@ func closeWrite(c any) {
 	}
 }
 
-// markClosing stops new tunnels; closingMu orders it against acquireTunnel's
-// tunnelWG.Add so shutdown's tunnelWG.Wait cannot miss a late arrival.
 func (p *proxyServer) markClosing() {
 	p.closingMu.Lock()
 	p.closing.Store(true)
@@ -1885,9 +1860,6 @@ func (p *proxyServer) shutdown(ctx context.Context, httpsSrv *http.Server) {
 	srvCtx, srvCancel := context.WithCancel(context.Background())
 	defer srvCancel()
 
-	// srvDone is closed (not sent on) so both the allDone waiter and the
-	// forced-close path below can observe completion; srvErr is written
-	// before close, so reads after <-srvDone are synchronized.
 	var srvErr error
 	srvDone := make(chan struct{})
 	go func() {
@@ -1962,8 +1934,6 @@ func (p *proxyServer) isSelfTarget(r *http.Request, hostport string) bool {
 		return slices.ContainsFunc(p.selfHosts, func(d string) bool { return strings.EqualFold(host, d) })
 	}
 	ip = ip.Unmap()
-	// Without ALLOW_PRIVATE_IPS any port on our own non-loopback address is a
-	// loop; otherwise (or on loopback) only the listener's exact address:port is.
 	anyPort := !p.allowPrivateIPs && !ip.IsLoopback()
 	if anyPort && slices.Contains(p.selfIPs, ip) {
 		return true
@@ -2070,27 +2040,25 @@ var (
 	globalUnicastV6 = netip.MustParsePrefix("2000::/3")
 
 	blockedV4Prefixes = []netip.Prefix{
-		netip.MustParsePrefix("0.0.0.0/8"),       // RFC 1122 "this network" (routes to localhost on Linux)
-		netip.MustParsePrefix("100.64.0.0/10"),   // RFC 6598 CGNAT
-		netip.MustParsePrefix("192.0.0.0/24"),    // RFC 6890 IETF Protocol Assignments
-		netip.MustParsePrefix("192.0.2.0/24"),    // RFC 5737 TEST-NET-1
-		netip.MustParsePrefix("192.88.99.0/24"),  // RFC 7526 Deprecated 6to4 Relay Anycast
-		netip.MustParsePrefix("198.18.0.0/15"),   // RFC 2544 Benchmarking / SDN
-		netip.MustParsePrefix("198.51.100.0/24"), // RFC 5737 TEST-NET-2
-		netip.MustParsePrefix("203.0.113.0/24"),  // RFC 5737 TEST-NET-3
-		netip.MustParsePrefix("240.0.0.0/4"),     // RFC 1112 Reserved + Limited Broadcast
+		netip.MustParsePrefix("0.0.0.0/8"),
+		netip.MustParsePrefix("100.64.0.0/10"),
+		netip.MustParsePrefix("192.0.0.0/24"),
+		netip.MustParsePrefix("192.0.2.0/24"),
+		netip.MustParsePrefix("192.88.99.0/24"),
+		netip.MustParsePrefix("198.18.0.0/15"),
+		netip.MustParsePrefix("198.51.100.0/24"),
+		netip.MustParsePrefix("203.0.113.0/24"),
+		netip.MustParsePrefix("240.0.0.0/4"),
 	}
 
-	// Non-globally-reachable prefixes inside 2000::/3; addresses outside 2000::/3
-	// are rejected upfront by !globalUnicastV6.Contains.
 	blockedV6Prefixes = []netip.Prefix{
-		netip.MustParsePrefix("2001::/32"),     // RFC 4380 Teredo
-		netip.MustParsePrefix("2001:2::/48"),   // RFC 5180 Benchmarking
-		netip.MustParsePrefix("2001:10::/28"),  // RFC 4843 ORCHID
-		netip.MustParsePrefix("2001:20::/28"),  // RFC 7343 ORCHIDv2
-		netip.MustParsePrefix("2001:db8::/32"), // RFC 3849 Documentation
-		netip.MustParsePrefix("2002::/16"),     // RFC 3056 6to4
-		netip.MustParsePrefix("3fff::/20"),     // RFC 9637 Documentation
+		netip.MustParsePrefix("2001::/32"),
+		netip.MustParsePrefix("2001:2::/48"),
+		netip.MustParsePrefix("2001:10::/28"),
+		netip.MustParsePrefix("2001:20::/28"),
+		netip.MustParsePrefix("2001:db8::/32"),
+		netip.MustParsePrefix("2002::/16"),
+		netip.MustParsePrefix("3fff::/20"),
 	}
 )
 
@@ -2158,8 +2126,6 @@ func loadEnvFile(path string) error {
 	}
 	defer f.Close()
 
-	// Keys already in the process environment win; within the file the last
-	// definition wins, matching shell, systemd EnvironmentFile and Docker.
 	fromFile := make(map[string]bool)
 	scanner := bufio.NewScanner(f)
 	for lineNo := 1; scanner.Scan(); lineNo++ {
