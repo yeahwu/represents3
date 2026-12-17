@@ -1084,9 +1084,18 @@ func TestConcurrentConnectDuringShutdownRace(t *testing.T) {
 	}
 
 	time.Sleep(10 * time.Millisecond)
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer cancel()
-	ps.waitTunnels(ctx)
+	ps.markClosing()
+	tunnelsDone := make(chan struct{})
+	go func() {
+		ps.tunnelWG.Wait()
+		close(tunnelsDone)
+	}()
+	select {
+	case <-tunnelsDone:
+	case <-time.After(200 * time.Millisecond):
+	}
+	ps.closeActiveTunnels()
+	<-tunnelsDone
 	wg.Wait()
 
 	req, _ := http.NewRequest(http.MethodConnect, proxySrv.URL, http.NoBody)
@@ -1796,7 +1805,7 @@ func BenchmarkCheckAuthParallelWithActiveScanners(b *testing.B) {
 func BenchmarkCopyStream64K(b *testing.B) {
 	payload := bytes.Repeat([]byte("x"), 1<<20) // 1 MiB per op
 	var (
-		act = tunnelActivity{start: time.Now()}
+		act tunnelActivity
 		r   bytes.Reader
 	)
 
@@ -2324,4 +2333,209 @@ func TestShutdownPendingUpgradeAndPlainHTTPIdleTimeout(t *testing.T) {
 			t.Fatalf("stalled plain-HTTP stream took %v to abort", elapsed)
 		}
 	})
+
+	t.Run("pending plain-HTTP header wait returns 503 on shutdown and 502 on idle timeout", func(t *testing.T) {
+		hdrEntered := make(chan struct{}, 2)
+		hdrRelease := make(chan struct{})
+		defer close(hdrRelease)
+		slowHdr := startTCPListener(t, func(c net.Conn) {
+			_, _ = http.ReadRequest(bufio.NewReader(c))
+			hdrEntered <- struct{}{}
+			<-hdrRelease
+		})
+
+		// 1. Shutdown while waiting for upstream response headers must deliver 503 (not RST_STREAM).
+		psShut, srvShut := startTestProxy(t, true)
+		errCh := make(chan error, 1)
+		statusCh := make(chan int, 1)
+		go func() {
+			req, _ := http.NewRequest(http.MethodGet, srvShut.URL+"/wait-hdr", nil)
+			req.Host = slowHdr.Addr().String()
+			req.Header.Set("Proxy-Authorization", basicAuthHeader("alice", "s3cr#tPass"))
+			resp, err := srvShut.Client().Do(req)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			resp.Body.Close()
+			statusCh <- resp.StatusCode
+		}()
+		<-hdrEntered
+		psShut.closeActiveTunnels()
+		select {
+		case err := <-errCh:
+			t.Fatalf("expected clean 503 response on shutdown before headers, got transport error: %v", err)
+		case code := <-statusCh:
+			if code != http.StatusServiceUnavailable {
+				t.Fatalf("expected 503 on shutdown before headers, got %d", code)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for 503 on pending plain-HTTP request")
+		}
+
+		// 2. Idle timeout while waiting for upstream response headers must deliver 502.
+		_, srvIdle := startTestProxy(t, true, withConfig(func(c *config) {
+			c.TunnelIdleTimeout = 120 * time.Millisecond
+		}))
+		reqIdle, _ := http.NewRequest(http.MethodGet, srvIdle.URL+"/wait-idle", nil)
+		reqIdle.Host = slowHdr.Addr().String()
+		reqIdle.Header.Set("Proxy-Authorization", basicAuthHeader("alice", "s3cr#tPass"))
+		respIdle, err := srvIdle.Client().Do(reqIdle)
+		if err != nil {
+			t.Fatalf("expected clean 502 response on header idle timeout, got error: %v", err)
+		}
+		respIdle.Body.Close()
+		if respIdle.StatusCode != http.StatusBadGateway {
+			t.Fatalf("expected 502 on header idle timeout, got %d", respIdle.StatusCode)
+		}
+	})
+}
+
+func TestPlainHTTPConcurrencyLimitAndAllowNoAuthCamouflage(t *testing.T) {
+	t.Run("plain HTTP requests honor MaxConcurrentTunnels", func(t *testing.T) {
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			http.NewResponseController(w).Flush()
+			close(entered)
+			<-release
+		}))
+		defer upstream.Close()
+		u, _ := url.Parse(upstream.URL)
+
+		ps, proxySrv := startTestProxy(t, true, withConfig(func(c *config) {
+			c.MaxConcurrentTunnels = 1
+		}))
+
+		done1 := make(chan struct{})
+		go func() {
+			defer close(done1)
+			req1, _ := http.NewRequest(http.MethodGet, proxySrv.URL+"/hold", nil)
+			req1.Host = u.Host
+			req1.Header.Set("Proxy-Authorization", basicAuthHeader("alice", "s3cr#tPass"))
+			resp1, err := proxySrv.Client().Do(req1)
+			if err == nil {
+				_, _ = io.Copy(io.Discard, resp1.Body)
+				resp1.Body.Close()
+			}
+		}()
+		<-entered
+
+		req2, _ := http.NewRequest(http.MethodGet, proxySrv.URL+"/second", nil)
+		req2.Host = u.Host
+		req2.Header.Set("Proxy-Authorization", basicAuthHeader("alice", "s3cr#tPass"))
+		resp2, err := proxySrv.Client().Do(req2)
+		if err != nil {
+			close(release)
+			t.Fatalf("second plain HTTP request failed: %v", err)
+		}
+		resp2.Body.Close()
+		if resp2.StatusCode != http.StatusServiceUnavailable {
+			close(release)
+			t.Fatalf("expected 503 when plain HTTP exceeds MaxConcurrentTunnels, got %d", resp2.StatusCode)
+		}
+
+		close(release)
+		<-done1
+		if len(ps.tunnelSem) != 0 {
+			t.Fatalf("expected tunnel slot released after plain HTTP finished, got %d", len(ps.tunnelSem))
+		}
+	})
+
+	t.Run("ALLOW_NO_AUTH and fake-auth self probes return 404 camouflage", func(t *testing.T) {
+		_, openSrv := startTestProxy(t, false, withConfig(func(c *config) {
+			c.ProxyUser = ""
+			c.ProxyPass = ""
+			c.AllowNoAuth = true
+		}))
+		for _, badConnect := range []string{"proxy.test.local:443", "127.0.0.1:22", "bad:99999"} {
+			req, _ := http.NewRequest(http.MethodConnect, openSrv.URL, http.NoBody)
+			req.Host = badConnect
+			resp, err := openSrv.Client().Do(req)
+			if err != nil {
+				t.Fatalf("open proxy probe (%s) failed: %v", badConnect, err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusNotFound {
+				t.Fatalf("expected 404 camouflage on ALLOW_NO_AUTH probe %q, got %d", badConnect, resp.StatusCode)
+			}
+		}
+
+		// With auth enabled, wrong credentials against self host must return 404 without Proxy-Authenticate.
+		_, authSrv := startTestProxy(t, false)
+		selfProbe, _ := http.NewRequest(http.MethodConnect, authSrv.URL, http.NoBody)
+		selfProbe.Host = "proxy.test.local:443"
+		selfProbe.Header.Set("Proxy-Authorization", basicAuthHeader("alice", "wrong-pass"))
+		resp, err := authSrv.Client().Do(selfProbe)
+		if err != nil {
+			t.Fatalf("fake-auth self probe failed: %v", err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound || resp.Header.Get("Proxy-Authenticate") != "" {
+			t.Fatalf("expected 404 without Proxy-Authenticate on fake-auth self probe, got status=%d hdr=%q",
+				resp.StatusCode, resp.Header.Get("Proxy-Authenticate"))
+		}
+	})
+}
+
+func TestCachedSlowDialKeepsFullTimeoutAndDualStackPromotion(t *testing.T) {
+	ln := startTCPListener(t, func(c net.Conn) { _, _ = c.Write([]byte("slow-ok")) })
+	port := ln.Addr().(*net.TCPAddr).Port
+
+	ps := newProxyServer(config{
+		Domains:              []string{"proxy.test.local"},
+		AllowNoAuth:          true,
+		AllowPrivateIPs:      true,
+		UpstreamDialTimeout:  600 * time.Millisecond,
+		MaxConcurrentTunnels: 16,
+	}, nil)
+	defer ps.transport.CloseIdleConnections()
+
+	ps.dialer.SetMultipathTCP(false)
+	ps.dialer.ControlContext = func(ctx context.Context, _, _ string, _ syscall.RawConn) error {
+		select {
+		case <-time.After(380 * time.Millisecond): // > half (300ms), < full timeout (600ms)
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	ps.dns = newDNSCache(func(ctx context.Context, host string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+	})
+
+	// Seed DNS cache so the next dial takes the fromCache=true path.
+	if _, _, err := ps.dns.lookup(context.Background(), "slow-unchanged.example.test", time.Second); err != nil {
+		t.Fatalf("seed lookup failed: %v", err)
+	}
+
+	c, err := ps.dialUpstream(context.Background(), "tcp", fmt.Sprintf("slow-unchanged.example.test:%d", port))
+	if err != nil {
+		t.Fatalf("expected slow cached dial (380ms < 600ms) to succeed when DNS IP is unchanged, got: %v", err)
+	}
+	got, _ := io.ReadAll(c)
+	_ = c.Close()
+	if string(got) != "slow-ok" {
+		t.Fatalf("unexpected payload %q", string(got))
+	}
+
+	// Verify promote keeps opposite address family at index 1 for Happy Eyeballs.
+	cache := newDNSCache(func(ctx context.Context, host string) ([]netip.Addr, error) {
+		return []netip.Addr{
+			netip.MustParseAddr("1.1.1.1"),
+			netip.MustParseAddr("2606:4700:4700::1111"),
+			netip.MustParseAddr("1.0.0.1"),
+			netip.MustParseAddr("2606:4700:4700::1001"),
+		}, nil
+	})
+	addrs, _, err := cache.lookup(context.Background(), "interleave.example.test", time.Second)
+	if err != nil || !addrs[0].Is6() || !addrs[1].Is4() {
+		t.Fatalf("expected RFC 8305 IPv6-first interleaving, got %v (err=%v)", addrs, err)
+	}
+	cache.promote("interleave.example.test", netip.MustParseAddr("1.0.0.1"))
+	promoted, _, _ := cache.lookup(context.Background(), "interleave.example.test", time.Second)
+	if promoted[0] != netip.MustParseAddr("1.0.0.1") || !promoted[1].Is6() {
+		t.Fatalf("expected promoted v4 followed by opposite-family v6 at [1], got %v", promoted)
+	}
 }

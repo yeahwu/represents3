@@ -39,7 +39,7 @@ cp .env.example .env
 | `LISTEN_HTTPS` | `:443` | HTTPS forward proxy listen address |
 | `UPSTREAM_DIAL_TIMEOUT` | `10s` | Upstream TCP dial timeout |
 | `TUNNEL_IDLE_TIMEOUT` | `5m` | Bidirectional tunnel idle timeout (`0` to disable) |
-| `MAX_CONCURRENT_TUNNELS` | `4096` | Maximum concurrent `CONNECT` tunnels |
+| `MAX_CONCURRENT_TUNNELS` | `4096` | Maximum concurrent active proxy tunnels and HTTP streams |
 | `LOG_LEVEL` | `info` | Log level (`debug` \| `info` \| `warn` \| `error`) |
 | `LOG_FORMAT` | `text` | Log format (`text` \| `json`) |
 | `LOG_SOURCE` | `false` | Include source file and line in logs |

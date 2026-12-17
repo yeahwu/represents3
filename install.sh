@@ -121,9 +121,26 @@ get_env_val() {
     val="${line#*=}"
     val="${val#"${val%%[![:space:]]*}"}"
 
-    if [[ "$val" =~ ^\"(.*)\"([[:space:]]*#.*)?$ ]]; then
-        printf '%s' "${BASH_REMATCH[1]}"
-        return 0
+    if [[ "${val:0:1}" == '"' ]]; then
+        local i=1 len=${#val} ch out=""
+        while (( i < len )); do
+            ch="${val:i:1}"
+            if [[ "$ch" == '\' ]] && (( i + 1 < len )); then
+                (( i++ ))
+                case "${val:i:1}" in
+                    n) out+=$'\n' ;;
+                    r) out+=$'\r' ;;
+                    t) out+=$'\t' ;;
+                    *) out+="${val:i:1}" ;;
+                esac
+            elif [[ "$ch" == '"' ]]; then
+                printf '%s' "$out"
+                return 0
+            else
+                out+="$ch"
+            fi
+            (( i++ ))
+        done
     fi
     if [[ "$val" =~ ^\'([^\']*)\'([[:space:]]*#.*)?$ ]]; then
         printf '%s' "${BASH_REMATCH[1]}"
@@ -489,6 +506,15 @@ EOF
 
 # ===================== systemd service =====================
 write_service_unit() {
+    local script_dir="" local_unit=""
+    if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
+        script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+        local_unit="${script_dir}/systemd/${SERVICE_NAME}.service"
+    fi
+    if [[ -n "$local_unit" && -f "$local_unit" && "$SERVICE_USER" == "represents3" && "$DATA_DIR" == "/var/lib/represents3" && "$INSTALL_DIR" == "/usr/local/bin" && "$CONFIG_DIR" == "/etc/represents3" ]]; then
+        install -m 0644 "$local_unit" "/etc/systemd/system/${SERVICE_NAME}.service"
+        return 0
+    fi
     cat > "/etc/systemd/system/${SERVICE_NAME}.service" <<EOF
 [Unit]
 Description=represents3 HTTPS Forward Proxy (HTTP/2 & HTTP/1.1)
@@ -567,7 +593,7 @@ escape_dquote() {
 
 quote_csv_field() {
     local s="$1"
-    if [[ "$s" =~ [,\"[:space:]] ]]; then
+    if [[ "$s" =~ [,\"[:space:]#\;] ]]; then
         printf '"%s"' "$(escape_dquote "$s")"
     else
         printf '%s' "$s"

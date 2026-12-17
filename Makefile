@@ -48,9 +48,16 @@ docker-down:
 	docker compose down
 
 service-install:
-	id -u represents3 >/dev/null 2>&1 || sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin represents3
+	@getent group represents3 >/dev/null 2>&1 || grep -q '^represents3:' /etc/group 2>/dev/null || sudo groupadd --system represents3
+	@if ! id -u represents3 >/dev/null 2>&1; then \
+		SH_BIN=/usr/sbin/nologin; \
+		[ -x "$$SH_BIN" ] || SH_BIN=/sbin/nologin; \
+		[ -x "$$SH_BIN" ] || SH_BIN=/bin/false; \
+		sudo useradd --system --gid represents3 --no-create-home --shell "$$SH_BIN" represents3; \
+	fi
 	sudo install -m 0755 $(BINARY) /usr/local/bin/$(BINARY)
 	sudo install -d -m 0750 -o root -g represents3 /etc/represents3
+	sudo install -d -m 0700 -o represents3 -g represents3 /var/lib/represents3 /var/lib/represents3/cert-cache
 	@if [ ! -f /etc/represents3/env ]; then \
 		sudo install -m 0640 -o root -g represents3 .env.example /etc/represents3/env; \
 		echo "Created /etc/represents3/env from .env.example (please edit before starting)"; \
