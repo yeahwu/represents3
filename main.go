@@ -232,12 +232,6 @@ func (l *authLimiter) check(key netip.Addr, now time.Time) (blocked, tracked boo
 func (l *authLimiter) sweepAll(now time.Time) {
 	for i := range l.shards {
 		sh := &l.shards[i]
-		sh.mu.RLock()
-		empty := len(sh.entries) == 0
-		sh.mu.RUnlock()
-		if empty {
-			continue
-		}
 		sh.mu.Lock()
 		l.sweepShardLocked(sh, now)
 		sh.mu.Unlock()
@@ -334,7 +328,7 @@ type dnsCall struct {
 
 type dnsCache struct {
 	lookupFn func(ctx context.Context, host string) ([]netip.Addr, error)
-	mu       sync.RWMutex
+	mu       sync.Mutex
 	entries  map[string]dnsEntry
 	inflight map[string]*dnsCall
 }
@@ -415,36 +409,19 @@ func interleaveAddrs(raw []netip.Addr, preferV6 bool) []netip.Addr {
 }
 
 func (c *dnsCache) lookup(ctx context.Context, host string, timeout time.Duration) ([]netip.Addr, bool, error) {
-	key := dnsKey(host)
-	now := time.Now()
-
-	c.mu.RLock()
-	e, ok := c.entries[key]
-	c.mu.RUnlock()
-	if ok && now.Before(e.expiresAt) {
-		return c.serveCached(e, now, host, key, timeout)
-	}
-
+	key, now := dnsKey(host), time.Now()
 	c.mu.Lock()
 	if e, ok := c.entries[key]; ok && now.Before(e.expiresAt) {
+		if e.negErr == nil && !now.Before(e.freshAt) {
+			c.startOrJoinLocked(host, key, timeout)
+		}
 		c.mu.Unlock()
-		return c.serveCached(e, now, host, key, timeout)
+		return e.addrs, true, e.negErr
 	}
 	call := c.startOrJoinLocked(host, key, timeout)
 	c.mu.Unlock()
-
 	addrs, err := waitDNSCall(ctx, call)
 	return addrs, false, err
-}
-
-func (c *dnsCache) serveCached(e dnsEntry, now time.Time, host, key string, timeout time.Duration) ([]netip.Addr, bool, error) {
-	if e.negErr != nil {
-		return nil, true, e.negErr
-	}
-	if !now.Before(e.freshAt) {
-		c.triggerRefresh(host, key, timeout)
-	}
-	return e.addrs, true, nil
 }
 
 func (c *dnsCache) refresh(ctx context.Context, host string, timeout time.Duration) ([]netip.Addr, error) {
@@ -472,16 +449,6 @@ func (c *dnsCache) startOrJoinLocked(host, key string, timeout time.Duration) *d
 		go c.resolve(host, key, timeout, call)
 	}
 	return call
-}
-
-func (c *dnsCache) triggerRefresh(host, key string, timeout time.Duration) {
-	c.mu.Lock()
-	if _, active := c.inflight[key]; !active {
-		if e, ok := c.entries[key]; ok && e.negErr == nil && !time.Now().Before(e.freshAt) {
-			c.startOrJoinLocked(host, key, timeout)
-		}
-	}
-	c.mu.Unlock()
 }
 
 func (c *dnsCache) resolve(host, key string, timeout time.Duration, call *dnsCall) {
@@ -552,17 +519,8 @@ func (c *dnsCache) promote(host string, preferred netip.Addr) {
 	if !ok || len(e.addrs) <= 1 || e.addrs[0] == preferred || !slices.Contains(e.addrs, preferred) {
 		return
 	}
-	rest := make([]netip.Addr, 0, len(e.addrs)-1)
-	for _, a := range e.addrs {
-		if a != preferred {
-			rest = append(rest, a)
-		}
-	}
-	rest = interleaveAddrs(rest, !preferred.Is6())
-	reordered := make([]netip.Addr, 0, 1+len(rest))
-	reordered = append(reordered, preferred)
-	reordered = append(reordered, rest...)
-	e.addrs = reordered
+	rest := slices.DeleteFunc(slices.Clone(e.addrs), func(a netip.Addr) bool { return a == preferred })
+	e.addrs = append([]netip.Addr{preferred}, interleaveAddrs(rest, !preferred.Is6())...)
 	c.entries[key] = e
 }
 
@@ -797,9 +755,6 @@ func (p *proxyServer) resolveDomainSelfIPs(timeout time.Duration) {
 
 func newProxyServer(cfg config, httpErrLog *log.Logger) *proxyServer {
 	selfHosts, _ := normalizeDomainSlice(cfg.Domains)
-	if httpErrLog == nil {
-		httpErrLog = newHTTPErrorLog(slog.Default().Handler())
-	}
 
 	forceCtx, forceCancel := context.WithCancel(context.Background())
 	ps := &proxyServer{
@@ -1003,7 +958,7 @@ func (p *proxyServer) dialUpstream(parentCtx context.Context, network, address s
 		probeTimer.Stop()
 	}
 	if err == nil {
-		if len(addrs) > 1 && usedIP.IsValid() && usedIP != addrs[0] {
+		if usedIP != addrs[0] {
 			p.dns.promote(host, usedIP)
 		}
 		return conn, nil
@@ -1025,11 +980,11 @@ func (p *proxyServer) dialUpstream(parentCtx context.Context, network, address s
 	if lookupErr != nil || slices.Equal(freshAddrs, addrs) {
 		return nil, err
 	}
-	conn, usedIP, retryErr := p.dialAddrs(ctx, network, port, freshAddrs)
-	if retryErr == nil && len(freshAddrs) > 1 && usedIP.IsValid() && usedIP != freshAddrs[0] {
+	conn, usedIP, err = p.dialAddrs(ctx, network, port, freshAddrs)
+	if err == nil && usedIP != freshAddrs[0] {
 		p.dns.promote(host, usedIP)
 	}
-	return conn, retryErr
+	return conn, err
 }
 
 func (p *proxyServer) dialAddrs(ctx context.Context, network, port string, addrs []netip.Addr) (net.Conn, netip.Addr, error) {
@@ -1087,10 +1042,7 @@ func (p *proxyServer) dialAddrs(ctx context.Context, network, port string, addrs
 	defer timer.Stop()
 	var timerC <-chan time.Time
 
-	advance := func(stopTimer bool) {
-		if stopTimer {
-			timer.Stop()
-		}
+	advance := func() {
 		if nextIdx < len(usable) && ctx.Err() == nil {
 			startDial(usable[nextIdx])
 			nextIdx++
@@ -1103,7 +1055,7 @@ func (p *proxyServer) dialAddrs(ctx context.Context, network, port string, addrs
 			timerC = nil
 		}
 	}
-	advance(false)
+	advance()
 
 	var firstErr error
 	for inflight > 0 || nextIdx < len(usable) {
@@ -1117,10 +1069,10 @@ func (p *proxyServer) dialAddrs(ctx context.Context, network, port string, addrs
 				firstErr = res.err
 			}
 			if nextIdx < len(usable) {
-				advance(true)
+				advance()
 			}
 		case <-timerC:
-			advance(false)
+			advance()
 		case <-ctx.Done():
 			if !claimed.CompareAndSwap(false, true) {
 				for {
@@ -1293,9 +1245,6 @@ func parseHTTPProxyTarget(r *http.Request) (httpHost, target string, err error) 
 }
 
 func (p *proxyServer) authorized(raw string) bool {
-	if !p.authEnabled {
-		return true
-	}
 	if len(raw) < 6 || !strings.EqualFold(raw[:6], "basic ") {
 		return false
 	}
@@ -1542,11 +1491,8 @@ func (p *proxyServer) handleHTTP(w http.ResponseWriter, r *http.Request) {
 			cancel()
 			uw.closeConn()
 		}
-		stopForce := context.AfterFunc(p.forceCtx, abort)
-		defer func() {
-			stopForce()
-			cancel()
-		}()
+		defer cancel()
+		defer context.AfterFunc(p.forceCtx, abort)()
 		state := &httpReqState{
 			clientCtx:   clientCtx,
 			isUpgrade:   true,
@@ -1600,8 +1546,7 @@ func (p *proxyServer) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if p.idleTimeout > 0 {
 		act := &tunnelActivity{}
-		stopIdle := act.startWatchdog(p.idleTimeout, abort)
-		defer stopIdle()
+		defer act.startWatchdog(p.idleTimeout, abort)()
 		state.act = act
 		if r.Body != nil && r.Body != http.NoBody && r.ContentLength != 0 {
 			r.Body = &touchReadCloser{ReadCloser: r.Body, slot: &act.up}
@@ -1758,9 +1703,6 @@ type tunnelActivity struct {
 }
 
 func (a *tunnelActivity) startWatchdog(idleTimeout time.Duration, onTimeout func()) func() {
-	if idleTimeout <= 0 {
-		return func() {}
-	}
 	const maxTicks = 4
 	step := max(idleTimeout/maxTicks, time.Millisecond)
 
@@ -1908,19 +1850,12 @@ func stripHost(hostport string) string {
 }
 
 func localConnAddrPort(r *http.Request) (netip.AddrPort, bool) {
-	if r == nil {
+	a, ok := r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr)
+	if !ok {
 		return netip.AddrPort{}, false
 	}
-	switch a := r.Context().Value(http.LocalAddrContextKey).(type) {
-	case *net.TCPAddr:
-		ap := a.AddrPort()
-		return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), ap.IsValid()
-	case net.Addr:
-		if ap, err := netip.ParseAddrPort(a.String()); err == nil {
-			return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), true
-		}
-	}
-	return netip.AddrPort{}, false
+	ap := a.AddrPort()
+	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), ap.IsValid()
 }
 
 func (p *proxyServer) isSelfTarget(r *http.Request, hostport string) bool {
@@ -2104,9 +2039,6 @@ func newLogger(levelStr, format string, addSource bool, out io.Writer) (*slog.Lo
 		if err := level.UnmarshalText([]byte(s)); err != nil {
 			return nil, fmt.Errorf("invalid LOG_LEVEL %q: supported values are debug|info|warn|error", levelStr)
 		}
-	}
-	if out == nil {
-		out = os.Stdout
 	}
 	opts := &slog.HandlerOptions{Level: level, AddSource: addSource}
 	switch strings.ToLower(strings.TrimSpace(format)) {
