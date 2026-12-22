@@ -20,6 +20,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"slices"
@@ -554,7 +555,7 @@ func main() {
 	}
 	slog.SetDefault(logger)
 
-	if err := ensureWritableDir(cfg.CertCacheDir); err != nil {
+	if err := ensureWritableDir(cfg.certCachePath()); err != nil {
 		fatal("certificate cache directory check failed", "error", err)
 	}
 	if configPath != "" {
@@ -567,15 +568,9 @@ func main() {
 		slog.Warn("proxy authentication is DISABLED (ALLOW_NO_AUTH=true)")
 	}
 
-	manager := &autocert.Manager{
-		Prompt:     autocert.AcceptTOS,
-		Cache:      autocert.DirCache(cfg.CertCacheDir),
-		HostPolicy: autocert.HostWhitelist(cfg.Domains...),
-		Email:      cfg.AcmeEmail,
-	}
+	manager := newCertManager(cfg)
 	if cfg.AcmeStaging {
-		manager.Client = &acme.Client{DirectoryURL: letsEncryptStagingDirectory}
-		slog.Info("ACME staging enabled")
+		slog.Info("ACME staging enabled", "cert_cache", cfg.certCachePath())
 	}
 
 	httpErrLog := newHTTPErrorLog(logger.Handler())
@@ -676,6 +671,26 @@ func main() {
 	}
 }
 
+func (c *config) certCachePath() string {
+	if c.AcmeStaging {
+		return filepath.Join(c.CertCacheDir, "staging")
+	}
+	return c.CertCacheDir
+}
+
+func newCertManager(cfg config) *autocert.Manager {
+	m := &autocert.Manager{
+		Prompt:     autocert.AcceptTOS,
+		Cache:      autocert.DirCache(cfg.certCachePath()),
+		HostPolicy: autocert.HostWhitelist(cfg.Domains...),
+		Email:      cfg.AcmeEmail,
+	}
+	if cfg.AcmeStaging {
+		m.Client = &acme.Client{DirectoryURL: letsEncryptStagingDirectory}
+	}
+	return m
+}
+
 func fatal(msg string, args ...any) {
 	slog.Error(msg, args...)
 	os.Exit(1)
@@ -696,11 +711,27 @@ func (w httpErrorLogWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+var handshakeNoisePrefixes = []string{
+	"EOF",
+	"unexpected EOF",
+	"tls: ",
+	"remote error: ",
+	"local error: ",
+	"read tcp ",
+	"write tcp ",
+	"client sent an HTTP request",
+	"acme/autocert: missing server name",
+	"acme/autocert: server name ",
+	"acme/autocert: host ",
+	"acme/autocert: no token cert ",
+}
+
 func httpErrorLogLevel(msg string) slog.Level {
-	if strings.HasPrefix(msg, "http: TLS handshake error") &&
-		(!strings.Contains(msg, "acme") || strings.Contains(msg, "server name") ||
-			strings.Contains(msg, "HostWhitelist") || strings.Contains(msg, "no token cert")) {
-		return slog.LevelDebug
+	if rest, ok := strings.CutPrefix(msg, "http: TLS handshake error from "); ok {
+		_, cause, _ := strings.Cut(rest, ": ")
+		if slices.ContainsFunc(handshakeNoisePrefixes, func(p string) bool { return strings.HasPrefix(cause, p) }) {
+			return slog.LevelDebug
+		}
 	}
 	return slog.LevelWarn
 }
@@ -836,6 +867,7 @@ func newProxyServer(cfg config, httpErrLog *log.Logger) *proxyServer {
 					return errors.New("unexpected 101 switching protocols from upstream")
 				}
 				if ps.idleTimeout > 0 {
+					state.stopIdle()
 					if rwc, ok := resp.Body.(io.ReadWriteCloser); ok {
 						resp.Body = newIdleRWC(rwc, ps.idleTimeout, state.abort)
 					}
@@ -843,10 +875,8 @@ func newProxyServer(cfg config, httpErrLog *log.Logger) *proxyServer {
 				body := resp.Body
 				context.AfterFunc(r.Context(), func() { _ = body.Close() })
 			} else if state != nil {
-				if state.markStreaming != nil {
-					if err := state.markStreaming(); err != nil {
-						return err
-					}
+				if err := state.markStreaming(); err != nil {
+					return err
 				}
 				if state.act != nil {
 					state.act.dn.recordRead()
@@ -1484,28 +1514,13 @@ func (p *proxyServer) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	r.Host = httpHost
 	clientCtx := r.Context()
 
-	if isUpgrade {
-		uw := &upgradeCaptureWriter{ResponseWriter: w}
-		ctx, cancel := context.WithCancel(clientCtx)
-		abort := func() {
-			cancel()
-			uw.closeConn()
-		}
-		defer cancel()
-		defer context.AfterFunc(p.forceCtx, abort)()
-		state := &httpReqState{
-			clientCtx:   clientCtx,
-			isUpgrade:   true,
-			upgradeConn: uw,
-			abort:       abort,
-		}
-		r = r.WithContext(context.WithValue(ctx, httpReqStateCtxKey{}, state))
-		p.httpProxy.ServeHTTP(uw, r)
-		return
-	}
-
 	ctx, cancel := context.WithCancel(clientCtx)
 	rc := http.NewResponseController(w)
+	var uw *upgradeCaptureWriter
+	if isUpgrade {
+		uw = &upgradeCaptureWriter{ResponseWriter: w}
+		w = uw
+	}
 	var (
 		abortMu   sync.Mutex
 		aborted   bool
@@ -1520,6 +1535,9 @@ func (p *proxyServer) handleHTTP(w http.ResponseWriter, r *http.Request) {
 			_ = rc.SetWriteDeadline(time.Unix(1, 0))
 		}
 		abortMu.Unlock()
+		if uw != nil {
+			uw.closeConn()
+		}
 	}
 	markStreaming := func() error {
 		abortMu.Lock()
@@ -1541,13 +1559,16 @@ func (p *proxyServer) handleHTTP(w http.ResponseWriter, r *http.Request) {
 
 	state := &httpReqState{
 		clientCtx:     clientCtx,
+		isUpgrade:     isUpgrade,
+		upgradeConn:   uw,
 		abort:         abort,
 		markStreaming: markStreaming,
 	}
 	if p.idleTimeout > 0 {
 		act := &tunnelActivity{}
-		defer act.startWatchdog(p.idleTimeout, abort)()
 		state.act = act
+		state.stopIdle = act.startWatchdog(p.idleTimeout, abort)
+		defer state.stopIdle()
 		if r.Body != nil && r.Body != http.NoBody && r.ContentLength != 0 {
 			r.Body = &touchReadCloser{ReadCloser: r.Body, slot: &act.up}
 		}
@@ -1584,6 +1605,7 @@ type httpReqState struct {
 	isUpgrade     bool
 	upgradeConn   *upgradeCaptureWriter
 	act           *tunnelActivity
+	stopIdle      func()
 	abort         func()
 	markStreaming func() error
 }

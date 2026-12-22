@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -22,6 +23,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/crypto/acme/autocert"
 )
 
 func basicAuthHeader(user, pass string) string {
@@ -2554,6 +2557,13 @@ func TestHTTPErrorLogDemotesHandshakeNoise(t *testing.T) {
 		"http: TLS handshake error from 198.51.100.7:4242: client sent an HTTP request to an HTTPS server":          slog.LevelDebug,
 		`http: TLS handshake error from 198.51.100.7:4242: 429 urn:ietf:params:acme:error:rateLimited: too many`:    slog.LevelWarn,
 		`http: TLS handshake error from 198.51.100.7:4242: acme/autocert: unable to satisfy "u" for domain "d"`:     slog.LevelWarn,
+		"http: TLS handshake error from [2001:db8::7]:4242: read tcp [::1]:443->[2001:db8::7]:4242: i/o timeout":    slog.LevelDebug,
+		"http: TLS handshake error from 198.51.100.7:4242: remote error: tls: bad certificate":                      slog.LevelDebug,
+		"http: TLS handshake error from 198.51.100.7:4242: tls: client offered only unsupported versions: [301]":    slog.LevelDebug,
+		"http: TLS handshake error from 198.51.100.7:4242: open /cert-cache/proxy.foo.com: permission denied":       slog.LevelWarn,
+		"http: TLS handshake error from [2001:db8::7]:4242: open /cert-cache/proxy.foo.com: permission denied":      slog.LevelWarn,
+		"http: TLS handshake error from 198.51.100.7:4242: context deadline exceeded":                               slog.LevelWarn,
+		`http: TLS handshake error from 198.51.100.7:4242: Get "https://acme.test/directory": EOF`:                  slog.LevelWarn,
 		"httputil: ReverseProxy read error during body copy: unexpected EOF":                                        slog.LevelWarn,
 	} {
 		if got := httpErrorLogLevel(msg); got != want {
@@ -2571,6 +2581,183 @@ func TestHTTPErrorLogDemotesHandshakeNoise(t *testing.T) {
 	if out := buf.String(); !strings.Contains(out, "level=WARN") || !strings.Contains(out, "superfluous") {
 		t.Fatalf("expected other server errors at warn, got %q", out)
 	}
+}
+
+func TestUnreadableCachedCertIsLoggedAtWarn(t *testing.T) {
+	const domain = "proxy.review.test"
+	cfg := config{Domains: []string{domain}, CertCacheDir: t.TempDir()}
+	// A directory in place of the certificate file makes the cache read fail even when running as root.
+	if err := os.Mkdir(filepath.Join(cfg.CertCacheDir, domain), 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	logged := make(chan string, 8)
+	srv := httptest.NewUnstartedServer(http.NotFoundHandler())
+	srv.Config.ErrorLog = newHTTPErrorLog(slog.NewTextHandler(chanWriter(logged), &slog.HandlerOptions{Level: slog.LevelInfo}))
+	srv.Config.TLSConfig = newCertManager(cfg).TLSConfig()
+	ln := srv.Listener
+	go func() { _ = srv.Config.ServeTLS(ln, "", "") }()
+	defer srv.Config.Close()
+
+	if c, err := tls.Dial("tcp", ln.Addr().String(), &tls.Config{ServerName: domain, InsecureSkipVerify: true}); err == nil {
+		c.Close()
+		t.Fatal("expected handshake to fail when the cached certificate is unreadable")
+	}
+	select {
+	case line := <-logged:
+		if !strings.Contains(line, "level=WARN") || !strings.Contains(line, domain) {
+			t.Fatalf("expected a warning naming the unreadable certificate, got %q", line)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("certificate cache failure was not logged at info level")
+	}
+}
+
+type chanWriter chan string
+
+func (w chanWriter) Write(p []byte) (int, error) {
+	w <- string(p)
+	return len(p), nil
+}
+
+func TestStagingCertCacheIsSeparateFromProduction(t *testing.T) {
+	const domain = "proxy.review.test"
+	prod := config{Domains: []string{domain}, CertCacheDir: t.TempDir()}
+	staging := prod
+	staging.AcmeStaging = true
+
+	if err := ensureWritableDir(staging.certCachePath()); err != nil {
+		t.Fatalf("prepare staging cache: %v", err)
+	}
+	stagingMgr, prodMgr := newCertManager(staging), newCertManager(prod)
+	if stagingMgr.Client == nil || stagingMgr.Client.DirectoryURL != letsEncryptStagingDirectory {
+		t.Fatalf("staging manager does not use the staging directory: %+v", stagingMgr.Client)
+	}
+	if prodMgr.Client != nil {
+		t.Fatalf("production manager must use the default ACME client, got %+v", prodMgr.Client)
+	}
+
+	ctx := context.Background()
+	if err := stagingMgr.Cache.Put(ctx, domain, []byte("staging")); err != nil {
+		t.Fatalf("store staging certificate: %v", err)
+	}
+	if data, err := prodMgr.Cache.Get(ctx, domain); err != autocert.ErrCacheMiss {
+		t.Fatalf("production must not see the staging certificate, got data=%q err=%v", data, err)
+	}
+	if err := prodMgr.Cache.Put(ctx, domain, []byte("production")); err != nil {
+		t.Fatalf("store production certificate: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(prod.CertCacheDir, domain)); err != nil || string(data) != "production" {
+		t.Fatalf("production cache location changed: data=%q err=%v", data, err)
+	}
+	if data, err := stagingMgr.Cache.Get(ctx, domain); err != nil || string(data) != "staging" {
+		t.Fatalf("staging certificate was overwritten: data=%q err=%v", data, err)
+	}
+}
+
+func TestUpgradeRequestIdleTimeout(t *testing.T) {
+	const idle = 200 * time.Millisecond
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rc := http.NewResponseController(w)
+		if r.Header.Get("Upgrade") == "websocket" {
+			conn, bufrw, err := rc.Hijack()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_, _ = bufrw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+			_ = bufrw.Flush()
+			_, _ = io.Copy(conn, bufrw)
+			return
+		}
+		if r.URL.Path == "/flood" {
+			buf := make([]byte, 64<<10)
+			for {
+				if _, err := w.Write(buf); err != nil {
+					return
+				}
+			}
+		}
+		_, _ = w.Write([]byte("head-"))
+		_ = rc.Flush()
+		<-r.Context().Done()
+	}))
+	defer upstream.Close()
+
+	start := func(t *testing.T, path, upgrade string) (*proxyServer, net.Conn, *bufio.Reader, *http.Response) {
+		t.Helper()
+		ps, proxySrv := startTestProxy(t, true, withConfig(func(c *config) { c.TunnelIdleTimeout = idle }))
+		conn, err := tls.Dial("tcp", proxySrv.Listener.Addr().String(), &tls.Config{
+			InsecureSkipVerify: true,
+			NextProtos:         []string{"http/1.1"},
+		})
+		if err != nil {
+			t.Fatalf("tls dial proxy: %v", err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		_, _ = fmt.Fprintf(conn,
+			"GET %s%s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: %s\r\nConnection: Upgrade\r\nUpgrade: %s\r\n\r\n",
+			upstream.URL, path, strings.TrimPrefix(upstream.URL, "http://"), basicAuthHeader("alice", "s3cr#tPass"), upgrade,
+		)
+		br := bufio.NewReader(conn)
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatalf("read response: %v", err)
+		}
+		return ps, conn, br, resp
+	}
+	waitReleased := func(t *testing.T, ps *proxyServer) {
+		t.Helper()
+		for deadline := time.Now().Add(2 * time.Second); len(ps.tunnelSem) > 0; time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("tunnel slot was not released after TunnelIdleTimeout")
+			}
+		}
+	}
+
+	t.Run("stalled non-101 response is aborted", func(t *testing.T) {
+		ps, _, _, resp := start(t, "/stall", "h2c")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected upstream 200 to pass through, got %d", resp.StatusCode)
+		}
+		waitReleased(t, ps)
+		if body, err := io.ReadAll(resp.Body); err == nil {
+			t.Fatalf("expected truncated body error, got clean EOF after %q", body)
+		}
+	})
+
+	t.Run("non-101 response to a client that stops reading is aborted", func(t *testing.T) {
+		ps, conn, _, resp := start(t, "/flood", "h2c")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected upstream 200 to pass through, got %d", resp.StatusCode)
+		}
+		// Stop reading long enough to be aborted, then drain: the endless body must have been cut short.
+		// Draining also unblocks the TLS close_notify, which crypto/tls may otherwise wait on for 5s.
+		time.Sleep(4 * idle)
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, err := io.Copy(io.Discard, resp.Body); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("expected truncated body after the client stalled past the idle timeout, got %v", err)
+		}
+		waitReleased(t, ps)
+	})
+
+	t.Run("active 101 tunnel outlives the idle timeout, then is reclaimed when silent", func(t *testing.T) {
+		ps, conn, br, resp := start(t, "/ws", "websocket")
+		if resp.StatusCode != http.StatusSwitchingProtocols {
+			t.Fatalf("expected 101, got %d", resp.StatusCode)
+		}
+		echo := make([]byte, 4)
+		for began := time.Now(); time.Since(began) < 4*idle; time.Sleep(idle / 8) {
+			if _, err := conn.Write([]byte("ping")); err != nil {
+				t.Fatalf("active tunnel write failed after %v: %v", time.Since(began), err)
+			}
+			if _, err := io.ReadFull(br, echo); err != nil || string(echo) != "ping" {
+				t.Fatalf("active tunnel echo failed after %v: %q %v", time.Since(began), echo, err)
+			}
+		}
+		waitReleased(t, ps)
+	})
 }
 
 func TestDNSCacheRefreshDoesNotEvictWhenFull(t *testing.T) {

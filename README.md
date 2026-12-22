@@ -33,7 +33,7 @@ cp .env.example .env
 | `ALLOW_NO_AUTH` | `false` | Explicitly allow running without authentication |
 | `ALLOW_PRIVATE_IPS` | `false` | Allow dialing loopback/private/link-local upstream IPs |
 | `ACME_EMAIL` | *(empty)* | Contact email for Let's Encrypt (do **not** use `@example.com`) |
-| `ACME_STAGING` | `false` | Use Let's Encrypt staging directory |
+| `ACME_STAGING` | `false` | Use Let's Encrypt staging directory (certificates are cached separately in `CERT_CACHE_DIR/staging`) |
 | `CERT_CACHE_DIR` | `./cert-cache` | Directory to cache issued TLS certificates |
 | `LISTEN_HTTP` | `:80` | ACME HTTP-01 listen address (`off` to disable and rely on TLS-ALPN-01) |
 | `LISTEN_HTTPS` | `:443` | HTTPS forward proxy listen address |
