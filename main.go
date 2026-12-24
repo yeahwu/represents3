@@ -44,12 +44,12 @@ const (
 	halfCloseDrainTimeout = 10 * time.Second
 	tunnelForceCloseGrace = 3 * time.Second
 	happyEyeballsDelay    = 250 * time.Millisecond
-	h2HandlerBufSize      = 4 << 10
+	h2HandlerBufSize      = 4 << 10 // at least handlerChunkWriteSize of net/http's HTTP/2 server, see h2FlushWriter
 
 	h2MaxConcurrentStreams = 1024
 	h2MaxReadFrameSize     = 256 * 1024
-	h2StreamRecvWindow     = 4 << 20
-	h2ConnRecvWindow       = 16 << 20
+	h2StreamRecvWindow     = 4 << 20  // per stream; ~160 Mbps of upload at 200ms RTT
+	h2ConnRecvWindow       = 16 << 20 // per connection; ~640 Mbps of upload at 200ms RTT
 
 	authFailWindow        = 1 * time.Minute
 	authBlockPenalty      = 3 * time.Minute
@@ -61,7 +61,7 @@ const (
 	authShardMaxEntries   = authMaxEntries / authShardCount
 
 	dnsCacheTTL        = 60 * time.Second
-	dnsCacheStaleTTL   = 60 * time.Second
+	dnsCacheStaleTTL   = 60 * time.Second // still served after dnsCacheTTL while a refresh runs in the background
 	dnsNegCacheTTL     = 5 * time.Second
 	dnsCacheMaxEntries = 4096
 )
@@ -72,6 +72,7 @@ var (
 	buildTime = "unknown"
 )
 
+// Without -ldflags, fall back to the version details embedded by the Go toolchain.
 func init() {
 	info, ok := debug.ReadBuildInfo()
 	if !ok {
@@ -147,17 +148,19 @@ type proxyServer struct {
 	selfHosts       []string
 	selfIPs         []netip.Addr
 	authEnabled     bool
-	authHash        [32]byte
+	authHash        [32]byte // SHA-256 of base64("user:pass")
 	authGuard       *authLimiter
 	idleTimeout     time.Duration
 	tunnelSem       chan struct{}
 	tunnelWG        sync.WaitGroup
 	closingMu       sync.Mutex
 	closing         atomic.Bool
-	forceCtx        context.Context
+	forceCtx        context.Context // cancelled to abort every active request and tunnel
 	forceCancel     context.CancelFunc
 }
 
+// authLimiter blocks client IPs after repeated authentication failures. active
+// counts tracked IPs so that requests skip the lookup while there are none.
 type authLimiter struct {
 	start     time.Time
 	active    atomic.Int64
@@ -197,16 +200,13 @@ func authShardIndex(key netip.Addr) uint32 {
 }
 
 func parseAuthKey(addr string) (netip.Addr, bool) {
-	var ip netip.Addr
-	if ap, err := netip.ParseAddrPort(addr); err == nil {
-		ip = ap.Addr()
-	} else if a, err := netip.ParseAddr(addr); err == nil {
-		ip = a
-	} else {
+	ap, err := netip.ParseAddrPort(addr)
+	if err != nil {
 		return netip.Addr{}, false
 	}
-	ip = ip.Unmap()
+	ip := ap.Addr().Unmap()
 	if ip.Is6() {
+		// A single client usually controls a whole /64.
 		ip = netip.PrefixFrom(ip, 64).Masked().Addr()
 	}
 	return ip, true
@@ -267,6 +267,8 @@ func (l *authLimiter) recordFailureKey(key netip.Addr, now time.Time) bool {
 			l.sweepShardLocked(s, now)
 		}
 		if len(s.entries) >= authShardMaxEntries {
+			// Still full: evict any entry that is not blocked, otherwise the one whose
+			// block ends first.
 			var (
 				evictKey     netip.Addr
 				hasEvict     bool
@@ -339,6 +341,10 @@ var (
 	v6Available atomic.Bool
 )
 
+// defaultDNSNetwork skips AAAA lookups on hosts without an IPv6 route. Dialing UDP
+// sends no packets, it only checks the routing table. Concurrent callers may probe
+// twice, which is harmless; letting only one of them probe would make the others
+// read v6Available before it is set.
 func defaultDNSNetwork() string {
 	now := time.Now().Unix()
 	if prev := v6ProbeUnix.Load(); prev == 0 || now-prev >= 60 {
@@ -372,6 +378,7 @@ func dnsKey(host string) string {
 	return strings.ToLower(strings.TrimRight(host, "."))
 }
 
+// interleaveAddrs removes duplicates and alternates address families (RFC 8305).
 func interleaveAddrs(raw []netip.Addr, preferV6 bool) []netip.Addr {
 	var v6, v4 []netip.Addr
 	for _, a := range raw {
@@ -409,6 +416,8 @@ func interleaveAddrs(raw []netip.Addr, preferV6 bool) []netip.Addr {
 	return out
 }
 
+// lookup also reports whether the answer came from the cache. Stale entries are
+// returned immediately and refreshed in the background.
 func (c *dnsCache) lookup(ctx context.Context, host string, timeout time.Duration) ([]netip.Addr, bool, error) {
 	key, now := dnsKey(host), time.Now()
 	c.mu.Lock()
@@ -453,6 +462,7 @@ func (c *dnsCache) startOrJoinLocked(host, key string, timeout time.Duration) *d
 }
 
 func (c *dnsCache) resolve(host, key string, timeout time.Duration, call *dnsCall) {
+	// Not tied to a caller's context: several callers may be waiting on this lookup.
 	lookupCtx, cancel := context.WithTimeout(context.Background(), timeout)
 	rawAddrs, err := c.lookupFn(lookupCtx, host)
 	cancel()
@@ -494,6 +504,8 @@ func (c *dnsCache) resolve(host, key string, timeout time.Duration, call *dnsCal
 	close(call.done)
 }
 
+// evictIfFullLocked makes room before key is inserted; refreshing a key that is
+// already cached does not grow the map, so it never evicts anything.
 func (c *dnsCache) evictIfFullLocked(key string, now time.Time) {
 	if _, exists := c.entries[key]; exists || len(c.entries) < dnsCacheMaxEntries {
 		return
@@ -511,6 +523,8 @@ func (c *dnsCache) evictIfFullLocked(key string, now time.Time) {
 	}
 }
 
+// promote moves the address that just worked to the front, so later dials do not
+// wait for an unreachable address family first.
 func (c *dnsCache) promote(host string, preferred netip.Addr) {
 	preferred = preferred.Unmap()
 	key := dnsKey(host)
@@ -644,7 +658,7 @@ func main() {
 		slog.Error("server fatal error", "error", err)
 		exitCode = 1
 	case <-ctx.Done():
-		stop()
+		stop() // restore default signal handling: a second signal exits immediately
 		slog.Info("received shutdown signal")
 	}
 
@@ -671,6 +685,8 @@ func main() {
 	}
 }
 
+// certCachePath keeps staging certificates apart: in a shared cache they would
+// still be served, untrusted, after ACME_STAGING is turned off.
 func (c *config) certCachePath() string {
 	if c.AcmeStaging {
 		return filepath.Join(c.CertCacheDir, "staging")
@@ -696,6 +712,7 @@ func fatal(msg string, args ...any) {
 	os.Exit(1)
 }
 
+// newHTTPErrorLog routes net/http's internal error log through slog.
 func newHTTPErrorLog(h slog.Handler) *log.Logger {
 	return log.New(httpErrorLogWriter{h}, "", 0)
 }
@@ -711,6 +728,9 @@ func (w httpErrorLogWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// handshakeNoisePrefixes are TLS handshake failures caused by scanners and broken
+// clients. They are routine on a public listener and logged at debug; anything
+// else, notably a failed certificate issuance, stays at warn.
 var handshakeNoisePrefixes = []string{
 	"EOF",
 	"unexpected EOF",
@@ -773,6 +793,9 @@ func appendSelfIP(dst []netip.Addr, raw net.IP) []netip.Addr {
 	return dst
 }
 
+// resolveDomainSelfIPs adds the public addresses PROXY_DOMAINS resolve to, so
+// tunnels back to this proxy via its public IP are refused. It must run before
+// the server starts serving: selfIPs is read without locking.
 func (p *proxyServer) resolveDomainSelfIPs(timeout time.Duration) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -804,12 +827,13 @@ func newProxyServer(cfg config, httpErrLog *log.Logger) *proxyServer {
 		forceCancel:     forceCancel,
 	}
 	if !cfg.AllowPrivateIPs {
+		// Final SSRF gate on the resolved socket address, whatever path picked it.
 		ps.dialer.Control = ps.dialControl
 	}
 
 	tr := &http.Transport{
 		DialContext:           ps.dialUpstream,
-		DisableCompression:    true,
+		DisableCompression:    true, // relay Accept-Encoding and the encoded body untouched
 		MaxIdleConns:          512,
 		MaxIdleConnsPerHost:   64,
 		MaxConnsPerHost:       256,
@@ -828,14 +852,14 @@ func newProxyServer(cfg config, httpErrLog *log.Logger) *proxyServer {
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.Out.URL.Scheme = "http"
 			pr.Out.URL.Host = pr.In.Host
-			if pr.Out.URL.Path == "" && pr.Out.URL.Opaque == "" {
-				pr.Out.URL.Path = "/"
-			}
+			// ReverseProxy drops unparsable query params (e.g. ';') before Rewrite;
+			// a forward proxy must pass the query through untouched.
 			pr.Out.URL.RawQuery = pr.In.URL.RawQuery
 			pr.Out.Host = pr.In.Host
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			state := reqState(r)
+			// After the 101 handover there is no ResponseWriter left to answer on.
 			if state != nil && state.upgradeConn != nil && state.upgradeConn.isHijacked() {
 				return
 			}
@@ -844,17 +868,15 @@ func newProxyServer(cfg config, httpErrLog *log.Logger) *proxyServer {
 					http.Error(w, "proxy is shutting down", http.StatusServiceUnavailable)
 					return
 				}
+				// The client is gone. Any other cancellation comes from the idle
+				// watchdog and is answered with a 502.
 				if state == nil || state.clientCtx.Err() != nil {
 					return
 				}
 			}
-			target := r.URL.Host
-			if target == "" {
-				target = r.Host
-			}
 			slog.Warn("HTTP upstream error",
 				"proto", r.Proto, "client", r.RemoteAddr,
-				"method", r.Method, "target", target, "error", err,
+				"method", r.Method, "target", r.URL.Host, "error", err,
 			)
 			http.Error(w, "upstream request failed", http.StatusBadGateway)
 		},
@@ -866,13 +888,24 @@ func newProxyServer(cfg config, httpErrLog *log.Logger) *proxyServer {
 					!strings.EqualFold(r.Header.Get("Upgrade"), resp.Header.Get("Upgrade")) {
 					return errors.New("unexpected 101 switching protocols from upstream")
 				}
+				// Aborted while the 101 was in flight: answer with an error instead of
+				// handing over a connection that is about to be closed.
+				if r.Context().Err() != nil {
+					return context.Canceled
+				}
 				if ps.idleTimeout > 0 {
-					state.stopIdle()
+					// From here on idleRWC tracks activity. If the first watchdog has already
+					// fired, its abort would hit the new tunnel.
+					if !state.stopIdle() {
+						return context.Canceled
+					}
 					if rwc, ok := resp.Body.(io.ReadWriteCloser); ok {
 						resp.Body = newIdleRWC(rwc, ps.idleTimeout, state.abort)
 					}
 				}
 				body := resp.Body
+				// ReverseProxy does not close the upstream connection when it bails out
+				// before the handover.
 				context.AfterFunc(r.Context(), func() { _ = body.Close() })
 			} else if state != nil {
 				if err := state.markStreaming(); err != nil {
@@ -880,9 +913,6 @@ func newProxyServer(cfg config, httpErrLog *log.Logger) *proxyServer {
 				}
 				if state.act != nil {
 					state.act.dn.recordRead()
-					if resp.Body != nil && resp.Body != http.NoBody {
-						resp.Body = &touchReadCloser{ReadCloser: resp.Body, slot: &state.act.dn}
-					}
 				}
 			}
 			if slog.Default().Enabled(r.Context(), slog.LevelInfo) {
@@ -934,6 +964,9 @@ func (p *proxyServer) dialControl(_, address string, _ syscall.RawConn) error {
 	return nil
 }
 
+// dialUpstream resolves and dials address. When the addresses came from the cache
+// and turn out to be slow or dead, it refreshes DNS and retries once if there is a
+// new address.
 func (p *proxyServer) dialUpstream(parentCtx context.Context, network, address string) (net.Conn, error) {
 	timeout := p.dialTimeout
 	ctx, cancel := context.WithTimeout(parentCtx, timeout)
@@ -955,6 +988,11 @@ func (p *proxyServer) dialUpstream(parentCtx context.Context, network, address s
 		return nil, err
 	}
 
+	// Ignores the order: resolvers rotate answers and promote reorders the cache.
+	hasNewAddr := func(fresh []netip.Addr) bool {
+		return slices.ContainsFunc(fresh, func(a netip.Addr) bool { return !slices.Contains(addrs, a) })
+	}
+
 	attemptCtx := ctx
 	var (
 		attemptCancel context.CancelFunc
@@ -969,11 +1007,12 @@ func (p *proxyServer) dialUpstream(parentCtx context.Context, network, address s
 			if half := time.Until(dl) / 2; half >= 100*time.Millisecond {
 				attemptCtx, attemptCancel = context.WithCancel(ctx)
 				defer attemptCancel()
+				// Half the timeout is used up: check for new addresses while still dialing.
 				probeTimer = time.AfterFunc(half, func() {
 					fresh, rerr := p.dns.refresh(ctx, host, timeout)
 					probeMu.Lock()
 					probed, probedAddrs, probedErr = true, fresh, rerr
-					changed := rerr == nil && !slices.Equal(fresh, addrs)
+					changed := rerr == nil && hasNewAddr(fresh)
 					probeMu.Unlock()
 					if changed {
 						attemptCancel()
@@ -1007,9 +1046,10 @@ func (p *proxyServer) dialUpstream(parentCtx context.Context, network, address s
 	if !wasProbed {
 		freshAddrs, lookupErr = p.dns.refresh(ctx, host, timeout)
 	}
-	if lookupErr != nil || slices.Equal(freshAddrs, addrs) {
+	if lookupErr != nil || !hasNewAddr(freshAddrs) {
 		return nil, err
 	}
+	// Known addresses are dialed again too, the refresh may have cut their attempt short.
 	conn, usedIP, err = p.dialAddrs(ctx, network, port, freshAddrs)
 	if err == nil && usedIP != freshAddrs[0] {
 		p.dns.promote(host, usedIP)
@@ -1017,6 +1057,8 @@ func (p *proxyServer) dialUpstream(parentCtx context.Context, network, address s
 	return conn, err
 }
 
+// dialAddrs races the allowed addresses (Happy Eyeballs, RFC 8305) and returns the
+// first connection.
 func (p *proxyServer) dialAddrs(ctx context.Context, network, port string, addrs []netip.Addr) (net.Conn, netip.Addr, error) {
 	var firstBlocked error
 	usable := make([]netip.Addr, 0, len(addrs))
@@ -1051,6 +1093,7 @@ func (p *proxyServer) dialAddrs(ctx context.Context, network, port string, addrs
 	raceCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	// Set by the winning dial, or on cancellation so that no dial can win any more.
 	var claimed atomic.Bool
 	resCh := make(chan dialRes, len(usable))
 	startDial := func(ip netip.Addr) {
@@ -1105,6 +1148,7 @@ func (p *proxyServer) dialAddrs(ctx context.Context, network, port string, addrs
 			advance()
 		case <-ctx.Done():
 			if !claimed.CompareAndSwap(false, true) {
+				// A dial won at the same moment; close its connection.
 				for {
 					if res := <-resCh; res.err == nil {
 						_ = res.conn.Close()
@@ -1118,12 +1162,11 @@ func (p *proxyServer) dialAddrs(ctx context.Context, network, port string, addrs
 			return nil, netip.Addr{}, firstErr
 		}
 	}
-	if firstErr == nil {
-		firstErr = firstBlocked
-	}
 	return nil, netip.Addr{}, firstErr
 }
 
+// handle answers anything that is not a proxy request with a plain 404, so that the
+// server looks like an ordinary website to probes.
 func (p *proxyServer) handle(w http.ResponseWriter, r *http.Request) {
 	rawAuth := strings.TrimSpace(r.Header.Get("Proxy-Authorization"))
 	if !p.isProxyRequest(r, rawAuth != "") {
@@ -1187,6 +1230,7 @@ func (p *proxyServer) checkAuth(w http.ResponseWriter, r *http.Request, raw stri
 		} else {
 			logAuthDebug(r, "proxy auth failed")
 		}
+		// Bad targets get the same 404 as without credentials.
 		if !p.validProxyTarget(r, false) {
 			http.NotFound(w, r)
 			return false
@@ -1208,7 +1252,8 @@ func requireProxyAuth(w http.ResponseWriter) {
 
 func (p *proxyServer) isProxyRequest(r *http.Request, hasAuthHdr bool) bool {
 	isConnect := r.Method == http.MethodConnect
-	isAbs := r.URL != nil && r.URL.IsAbs()
+	isAbs := r.URL.IsAbs()
+	// HTTP/2 has no absolute-form requests: any foreign authority is a proxy request.
 	if !isConnect && !isAbs {
 		if r.ProtoMajor < 2 || stripHost(r.Host) == "" || p.isSelfTarget(r, r.Host) {
 			return false
@@ -1217,6 +1262,8 @@ func (p *proxyServer) isProxyRequest(r *http.Request, hasAuthHdr bool) bool {
 	if hasAuthHdr {
 		return true
 	}
+	// Without credentials, only well-formed external targets count as proxy requests;
+	// loops, internal targets and malformed probes see a 404.
 	return p.validProxyTarget(r, true)
 }
 
@@ -1227,7 +1274,7 @@ func (p *proxyServer) validProxyTarget(r *http.Request, checkSSRF bool) bool {
 	)
 	switch {
 	case r.Method == http.MethodConnect:
-		target, err = normalizeConnectTarget(connectAuthority(r))
+		target, err = normalizeConnectTarget(r.Host)
 	case r.ProtoMajor >= 2 && isUpgradeRequest(r.Header):
 		return false
 	default:
@@ -1247,17 +1294,9 @@ func (p *proxyServer) validProxyTarget(r *http.Request, checkSSRF bool) bool {
 	return strings.Contains(host, ".") && host != "localhost" && !strings.HasSuffix(host, ".localhost")
 }
 
-func connectAuthority(r *http.Request) string {
-	if r.Host == "" && r.URL != nil {
-		return r.URL.Host
-	}
-	return r.Host
-}
-
+// parseHTTPProxyTarget extracts the upstream of a plain-HTTP proxy request; the
+// error text is safe to return to the client with 400 Bad Request.
 func parseHTTPProxyTarget(r *http.Request) (httpHost, target string, err error) {
-	if r.URL == nil {
-		return "", "", errors.New("bad proxy request")
-	}
 	raw := r.Host
 	if r.URL.IsAbs() {
 		if !strings.EqualFold(r.URL.Scheme, "http") {
@@ -1316,7 +1355,7 @@ func (p *proxyServer) acquireTunnel(w http.ResponseWriter, r *http.Request, targ
 }
 
 func (p *proxyServer) handleConnect(w http.ResponseWriter, r *http.Request) {
-	target, err := normalizeConnectTarget(connectAuthority(r))
+	target, err := normalizeConnectTarget(r.Host)
 	if err != nil {
 		http.Error(w, "invalid target host", http.StatusBadRequest)
 		return
@@ -1363,6 +1402,8 @@ func (p *proxyServer) handleConnectH2(w http.ResponseWriter, r *http.Request, ds
 		abortMu sync.Mutex
 		retired bool
 	)
+	// The past deadline unblocks a pending write. Once the handler has returned
+	// (retired), the ResponseWriter must not be touched any more.
 	abort := func() {
 		abortMu.Lock()
 		if !retired {
@@ -1396,16 +1437,14 @@ func (p *proxyServer) handleConnectH1(w http.ResponseWriter, r *http.Request, ds
 	}
 	defer clientConn.Close()
 
-	if _, err := rw.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
-		slog.Warn("CONNECT write 200 failed", "client", r.RemoteAddr, "target", target, "error", err)
-		return
-	}
+	_, _ = rw.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n")
 	if err := rw.Flush(); err != nil {
 		slog.Warn("CONNECT flush 200 failed", "client", r.RemoteAddr, "target", target, "error", err)
 		return
 	}
 
 	var clientReader io.Reader = clientConn
+	// The server may already have buffered data the client sent right after CONNECT.
 	if buffered := rw.Reader.Buffered(); buffered > 0 {
 		pre := make([]byte, buffered)
 		n, _ := io.ReadFull(rw.Reader, pre)
@@ -1413,17 +1452,19 @@ func (p *proxyServer) handleConnectH1(w http.ResponseWriter, r *http.Request, ds
 			clientReader = io.MultiReader(bytes.NewReader(pre[:n]), clientConn)
 		}
 	}
-	rw = nil
 
 	p.pipeTunnel(r, dst, target, start, clientReader, clientConn,
 		func() { _ = clientConn.Close(); _ = dst.Close() },
 		func() {
+			// Half-close, then give the client a limited time to finish its upload.
 			closeWrite(clientConn)
 			_ = clientConn.SetReadDeadline(time.Now().Add(halfCloseDrainTimeout))
 		},
 	)
 }
 
+// pipeTunnel copies both directions until they are done. abort tears down both
+// sides at once; onDownlinkEOF is called when the upstream finishes first.
 func (p *proxyServer) pipeTunnel(
 	r *http.Request,
 	dst net.Conn,
@@ -1539,6 +1580,8 @@ func (p *proxyServer) handleHTTP(w http.ResponseWriter, r *http.Request) {
 			uw.closeConn()
 		}
 	}
+	// Until the response has started, the ErrorHandler must still be able to write a
+	// 502 or 503, so abort only expires the write deadline afterwards.
 	markStreaming := func() error {
 		abortMu.Lock()
 		defer abortMu.Unlock()
@@ -1605,7 +1648,7 @@ type httpReqState struct {
 	isUpgrade     bool
 	upgradeConn   *upgradeCaptureWriter
 	act           *tunnelActivity
-	stopIdle      func()
+	stopIdle      func() bool
 	abort         func()
 	markStreaming func() error
 }
@@ -1633,6 +1676,8 @@ func (w *activityResponseWriter) Write(p []byte) (int, error) {
 	return w.slot.writeTo(w.ResponseWriter, p)
 }
 
+// upgradeCaptureWriter remembers the hijacked client connection so that abort can
+// close it.
 type upgradeCaptureWriter struct {
 	http.ResponseWriter
 	conn atomic.Pointer[net.Conn]
@@ -1655,19 +1700,18 @@ func (u *upgradeCaptureWriter) closeConn() {
 	}
 }
 
+// idleRWC applies the idle timeout to an upgraded (101) upstream connection.
 type idleRWC struct {
 	rwc      io.ReadWriteCloser
 	act      tunnelActivity
-	stopIdle func()
+	stopIdle func() bool
 }
 
 func newIdleRWC(rwc io.ReadWriteCloser, idleTimeout time.Duration, extraAbort func()) *idleRWC {
 	c := &idleRWC{rwc: rwc}
 	c.stopIdle = c.act.startWatchdog(idleTimeout, func() {
 		_ = rwc.Close()
-		if extraAbort != nil {
-			extraAbort()
-		}
+		extraAbort()
 	})
 	return c
 }
@@ -1684,6 +1728,8 @@ func (c *idleRWC) Write(p []byte) (int, error) { return c.act.up.writeTo(c.rwc, 
 func (c *idleRWC) CloseWrite() error           { closeWrite(c.rwc); return nil }
 func (c *idleRWC) Close() error                { c.stopIdle(); return c.rwc.Close() }
 
+// h2FlushWriter flushes after every write that the HTTP/2 handler buffer would
+// otherwise hold back; larger writes bypass that buffer and go out directly.
 type h2FlushWriter struct {
 	w  http.ResponseWriter
 	rc *http.ResponseController
@@ -1697,9 +1743,11 @@ func (fw h2FlushWriter) Write(p []byte) (int, error) {
 	return n, fw.rc.Flush()
 }
 
+// activitySlot tracks I/O progress in one direction without reading the clock:
+// bit 0 is set while a write is in flight, the remaining bits count completed I/O.
 type activitySlot struct {
 	v atomic.Uint64
-	_ [56]byte
+	_ [56]byte // keeps the two directions on separate cache lines
 }
 
 func (s *activitySlot) recordRead() { s.v.Add(2) }
@@ -1724,7 +1772,10 @@ type tunnelActivity struct {
 	dn activitySlot
 }
 
-func (a *tunnelActivity) startWatchdog(idleTimeout time.Duration, onTimeout func()) func() {
+// startWatchdog calls onTimeout once neither direction has made progress for
+// idleTimeout, or once a single write has been stuck for that long. The returned
+// stop function reports false if the watchdog had already fired or been stopped.
+func (a *tunnelActivity) startWatchdog(idleTimeout time.Duration, onTimeout func()) func() bool {
 	const maxTicks = 4
 	step := max(idleTimeout/maxTicks, time.Millisecond)
 
@@ -1742,6 +1793,7 @@ func (a *tunnelActivity) startWatchdog(idleTimeout time.Duration, onTimeout func
 			*n = 0
 		}
 	}
+	// Holding mu keeps the callback from using timer before it is assigned.
 	mu.Lock()
 	timer = time.AfterFunc(step, func() {
 		u, d := a.up.v.Load(), a.dn.v.Load()
@@ -1766,14 +1818,20 @@ func (a *tunnelActivity) startWatchdog(idleTimeout time.Duration, onTimeout func
 	})
 	mu.Unlock()
 
-	return func() {
+	return func() bool {
 		mu.Lock()
+		defer mu.Unlock()
+		if stopped {
+			return false
+		}
 		stopped = true
 		timer.Stop()
-		mu.Unlock()
+		return true
 	}
 }
 
+// copyStream copies src to dst through a pooled buffer, recording progress on
+// slot (nil when idle tracking is off). EOF from src is a clean finish.
 func copyStream(dst io.Writer, src io.Reader, slot *activitySlot) (int64, error) {
 	bp := copyBufPool.Get().(*[]byte)
 	defer copyBufPool.Put(bp)
@@ -1807,6 +1865,8 @@ func closeWrite(c any) {
 	}
 }
 
+// markClosing stops new tunnels; closingMu orders it against acquireTunnel's
+// tunnelWG.Add so shutdown's tunnelWG.Wait cannot miss a late arrival.
 func (p *proxyServer) markClosing() {
 	p.closingMu.Lock()
 	p.closing.Store(true)
@@ -1818,6 +1878,8 @@ func (p *proxyServer) closeActiveTunnels() {
 	p.forceCancel()
 }
 
+// shutdown waits for active requests and tunnels until ctx is done, then aborts
+// whatever is left.
 func (p *proxyServer) shutdown(ctx context.Context, httpsSrv *http.Server) {
 	p.markClosing()
 
@@ -1891,6 +1953,8 @@ func (p *proxyServer) isSelfTarget(r *http.Request, hostport string) bool {
 		return slices.ContainsFunc(p.selfHosts, func(d string) bool { return strings.EqualFold(host, d) })
 	}
 	ip = ip.Unmap()
+	// Without ALLOW_PRIVATE_IPS any port on our own non-loopback address is a
+	// loop; otherwise (or on loopback) only the listener's exact address:port is.
 	anyPort := !p.allowPrivateIPs && !ip.IsLoopback()
 	if anyPort && slices.Contains(p.selfIPs, ip) {
 		return true
@@ -1903,7 +1967,7 @@ func (p *proxyServer) isSelfTarget(r *http.Request, hostport string) bool {
 		return true
 	}
 	port, _ := strconv.ParseUint(portStr, 10, 16)
-	if !hasPort && r.Method != http.MethodConnect && r.URL != nil && r.URL.IsAbs() && strings.EqualFold(r.URL.Scheme, "http") {
+	if !hasPort && r.Method != http.MethodConnect && r.URL.IsAbs() && strings.EqualFold(r.URL.Scheme, "http") {
 		port = 80
 	}
 	return uint16(port) == la.Port()
@@ -1997,25 +2061,26 @@ var (
 	globalUnicastV6 = netip.MustParsePrefix("2000::/3")
 
 	blockedV4Prefixes = []netip.Prefix{
-		netip.MustParsePrefix("0.0.0.0/8"),
-		netip.MustParsePrefix("100.64.0.0/10"),
-		netip.MustParsePrefix("192.0.0.0/24"),
-		netip.MustParsePrefix("192.0.2.0/24"),
-		netip.MustParsePrefix("192.88.99.0/24"),
-		netip.MustParsePrefix("198.18.0.0/15"),
-		netip.MustParsePrefix("198.51.100.0/24"),
-		netip.MustParsePrefix("203.0.113.0/24"),
-		netip.MustParsePrefix("240.0.0.0/4"),
+		netip.MustParsePrefix("0.0.0.0/8"),       // RFC 1122 "this network" (reaches localhost on Linux)
+		netip.MustParsePrefix("100.64.0.0/10"),   // RFC 6598 CGNAT
+		netip.MustParsePrefix("192.0.0.0/24"),    // RFC 6890 IETF protocol assignments
+		netip.MustParsePrefix("192.0.2.0/24"),    // RFC 5737 TEST-NET-1
+		netip.MustParsePrefix("192.88.99.0/24"),  // RFC 7526 deprecated 6to4 relay anycast
+		netip.MustParsePrefix("198.18.0.0/15"),   // RFC 2544 benchmarking
+		netip.MustParsePrefix("198.51.100.0/24"), // RFC 5737 TEST-NET-2
+		netip.MustParsePrefix("203.0.113.0/24"),  // RFC 5737 TEST-NET-3
+		netip.MustParsePrefix("240.0.0.0/4"),     // RFC 1112 reserved, includes broadcast
 	}
 
+	// Only the exceptions inside 2000::/3; everything outside of it is blocked anyway.
 	blockedV6Prefixes = []netip.Prefix{
-		netip.MustParsePrefix("2001::/32"),
-		netip.MustParsePrefix("2001:2::/48"),
-		netip.MustParsePrefix("2001:10::/28"),
-		netip.MustParsePrefix("2001:20::/28"),
-		netip.MustParsePrefix("2001:db8::/32"),
-		netip.MustParsePrefix("2002::/16"),
-		netip.MustParsePrefix("3fff::/20"),
+		netip.MustParsePrefix("2001::/32"),     // RFC 4380 Teredo
+		netip.MustParsePrefix("2001:2::/48"),   // RFC 5180 benchmarking
+		netip.MustParsePrefix("2001:10::/28"),  // RFC 4843 ORCHID
+		netip.MustParsePrefix("2001:20::/28"),  // RFC 7343 ORCHIDv2
+		netip.MustParsePrefix("2001:db8::/32"), // RFC 3849 documentation
+		netip.MustParsePrefix("2002::/16"),     // RFC 3056 6to4
+		netip.MustParsePrefix("3fff::/20"),     // RFC 9637 documentation
 	}
 )
 
@@ -2025,8 +2090,7 @@ func isBlockedTargetIP(ip netip.Addr) bool {
 		return true
 	}
 	if ip.Is4() {
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
-			ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsMulticast() {
 			return true
 		}
 		return slices.ContainsFunc(blockedV4Prefixes, func(p netip.Prefix) bool { return p.Contains(ip) })
@@ -2083,10 +2147,11 @@ func loadEnvFile(path string) error {
 	fromFile := make(map[string]bool)
 	scanner := bufio.NewScanner(f)
 	for lineNo := 1; scanner.Scan(); lineNo++ {
-		line := strings.TrimSpace(scanner.Text())
+		line := scanner.Text()
 		if lineNo == 1 {
 			line = strings.TrimPrefix(line, "\uFEFF")
 		}
+		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
@@ -2100,10 +2165,12 @@ func loadEnvFile(path string) error {
 		if key = strings.TrimSpace(key); key == "" {
 			return fmt.Errorf("line %d: empty key", lineNo)
 		}
-		parsedVal, err := parseEnvValue(strings.TrimSpace(val))
+		parsedVal, err := parseEnvValue(val)
 		if err != nil {
 			return fmt.Errorf("line %d (%s): %w", lineNo, key, err)
 		}
+		// Keys already in the process environment win; within the file the last
+		// definition wins, matching shell, systemd EnvironmentFile and Docker.
 		if !fromFile[key] {
 			if _, exists := os.LookupEnv(key); exists {
 				continue
@@ -2117,7 +2184,11 @@ func loadEnvFile(path string) error {
 	return scanner.Err()
 }
 
-func parseEnvValue(v string) (string, error) {
+// parseEnvValue takes the text after '=' untrimmed: in an unquoted value a '#'
+// starts a comment only after whitespace, so "KEY= # note" is empty while
+// "KEY=#abc" keeps its value.
+func parseEnvValue(raw string) (string, error) {
+	v := strings.TrimSpace(raw)
 	if len(v) > 0 && v[0] == '"' {
 		for i := 1; i < len(v); i++ {
 			if v[i] == '\\' {
@@ -2143,9 +2214,9 @@ func parseEnvValue(v string) (string, error) {
 		}
 		return v[1 : end+1], nil
 	}
-	for i := 1; i < len(v); i++ {
-		if v[i] == '#' && (v[i-1] == ' ' || v[i-1] == '\t') {
-			return strings.TrimSpace(v[:i]), nil
+	for i := 1; i < len(raw); i++ {
+		if raw[i] == '#' && (raw[i-1] == ' ' || raw[i-1] == '\t') {
+			return strings.TrimSpace(raw[:i]), nil
 		}
 	}
 	return v, nil

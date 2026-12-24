@@ -628,12 +628,15 @@ func TestLoadEnvFileAndValidation(t *testing.T) {
 	dir := t.TempDir()
 	envPath := filepath.Join(dir, "proxy.env")
 	content := strings.Join([]string{
-		"\uFEFF# Comment line",
+		"\uFEFF  # Comment line",
 		"export TEST_ENV_DOMAIN=proxy.yourdomain.com # inline comment",
 		"TEST_ENV_PASS=Strong#Pass#123 # keep hashes inside password",
 		`TEST_ENV_QUOTED="value with # and spaces"`,
 		"TEST_ENV_SINGLE='literal $HOME #1'",
 		"TEST_ENV_OVERRIDE=from_file",
+		"TEST_ENV_EMPTY= # leave empty",
+		"TEST_ENV_HASH=#literal",
+		"TEST_ENV_SPACED = padded # comment",
 		"TEST_ENV_DUP=first",
 		"TEST_ENV_DUP=second",
 		"TEST_ENV_OVERRIDE=from_file_again",
@@ -645,7 +648,7 @@ func TestLoadEnvFileAndValidation(t *testing.T) {
 
 	t.Setenv("TEST_ENV_OVERRIDE", "from_process")
 	t.Cleanup(func() {
-		for _, k := range []string{"TEST_ENV_DOMAIN", "TEST_ENV_PASS", "TEST_ENV_QUOTED", "TEST_ENV_SINGLE", "TEST_ENV_DUP"} {
+		for _, k := range []string{"TEST_ENV_DOMAIN", "TEST_ENV_PASS", "TEST_ENV_QUOTED", "TEST_ENV_SINGLE", "TEST_ENV_EMPTY", "TEST_ENV_HASH", "TEST_ENV_SPACED", "TEST_ENV_DUP"} {
 			_ = os.Unsetenv(k)
 		}
 	})
@@ -665,6 +668,15 @@ func TestLoadEnvFileAndValidation(t *testing.T) {
 	}
 	if got := os.Getenv("TEST_ENV_SINGLE"); got != "literal $HOME #1" {
 		t.Errorf("TEST_ENV_SINGLE = %q", got)
+	}
+	if got, ok := os.LookupEnv("TEST_ENV_EMPTY"); !ok || got != "" {
+		t.Errorf("TEST_ENV_EMPTY = %q (set=%v), expected the comment to be ignored", got, ok)
+	}
+	if got := os.Getenv("TEST_ENV_HASH"); got != "#literal" {
+		t.Errorf("TEST_ENV_HASH = %q, expected # directly after = to be kept", got)
+	}
+	if got := os.Getenv("TEST_ENV_SPACED"); got != "padded" {
+		t.Errorf("TEST_ENV_SPACED = %q", got)
 	}
 	if got := os.Getenv("TEST_ENV_OVERRIDE"); got != "from_process" {
 		t.Errorf("expected process env precedence, got %q", got)
@@ -1677,6 +1689,91 @@ func TestDialUpstreamSkipsIdenticalRedialAndSupportsFailover(t *testing.T) {
 	if got := dials.Load(); got != 1 {
 		t.Fatalf("expected 1 dial attempt (skip duplicate re-dial of identical IP), got %d", got)
 	}
+}
+
+func TestDialUpstreamIgnoresDNSAnswerOrder(t *testing.T) {
+	const host = "reordered.example.test"
+	ln := startTCPListener(t, func(c net.Conn) { _, _ = c.Write([]byte("ok")) })
+	port := ln.Addr().(*net.TCPAddr).Port
+	v4, v6 := netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("::1")
+	unused := netip.MustParseAddr("127.0.0.9")
+
+	// The first lookup seeds the cache with answers[0]; later lookups return answers[1].
+	setup := func(t *testing.T, timeout time.Duration, answers [2][]netip.Addr, control func(ctx context.Context, address string) error) *proxyServer {
+		t.Helper()
+		ps := newProxyServer(config{
+			Domains:              []string{"proxy.test.local"},
+			AllowNoAuth:          true,
+			AllowPrivateIPs:      true,
+			UpstreamDialTimeout:  timeout,
+			MaxConcurrentTunnels: 16,
+		}, nil)
+		t.Cleanup(ps.transport.CloseIdleConnections)
+		ps.dialer.SetMultipathTCP(false)
+		ps.dialer.ControlContext = func(ctx context.Context, _, address string, _ syscall.RawConn) error {
+			return control(ctx, address)
+		}
+		var lookups atomic.Int32
+		ps.dns = newDNSCache(func(context.Context, string) ([]netip.Addr, error) {
+			return answers[min(lookups.Add(1)-1, 1)], nil
+		})
+		if _, _, err := ps.dns.lookup(context.Background(), host, time.Second); err != nil {
+			t.Fatalf("seed lookup failed: %v", err)
+		}
+		return ps
+	}
+	target := net.JoinHostPort(host, fmt.Sprint(port))
+
+	t.Run("slow dial survives a refresh that only reorders the addresses", func(t *testing.T) {
+		ps := setup(t, 600*time.Millisecond, [2][]netip.Addr{{v6, v4}, {v6, v4}}, func(ctx context.Context, address string) error {
+			if strings.HasPrefix(address, "[") {
+				return syscall.ECONNREFUSED
+			}
+			select {
+			case <-time.After(380 * time.Millisecond): // > half (300ms), < full timeout (600ms)
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+		ps.dns.promote(host, v4) // cached order is now v4, v6; a refresh returns v6, v4
+
+		c, err := ps.dialUpstream(context.Background(), "tcp", target)
+		if err != nil {
+			t.Fatalf("slow dial was cancelled although the IP set is unchanged: %v", err)
+		}
+		_ = c.Close()
+	})
+
+	t.Run("refused addresses are not dialed again in another order", func(t *testing.T) {
+		var dials atomic.Int32
+		ps := setup(t, time.Second, [2][]netip.Addr{{v4, unused}, {unused, v4}}, func(context.Context, string) error {
+			dials.Add(1)
+			return syscall.ECONNREFUSED
+		})
+		if _, err := ps.dialUpstream(context.Background(), "tcp", target); err == nil {
+			t.Fatal("expected dial error")
+		}
+		if got := dials.Load(); got != 2 {
+			t.Fatalf("expected each of the 2 addresses to be dialed once, got %d dials", got)
+		}
+	})
+
+	t.Run("known address is retried when a new one appears", func(t *testing.T) {
+		var v4Dials atomic.Int32
+		ps := setup(t, 600*time.Millisecond, [2][]netip.Addr{{v4}, {v4, unused}}, func(ctx context.Context, address string) error {
+			if strings.HasPrefix(address, v4.String()+":") && v4Dials.Add(1) > 1 {
+				return nil
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		c, err := ps.dialUpstream(context.Background(), "tcp", target)
+		if err != nil {
+			t.Fatalf("expected the known address to be retried next to the new one: %v", err)
+		}
+		_ = c.Close()
+	})
 }
 
 func TestCanonicalHTTPHostAndMalformedAuthority(t *testing.T) {
@@ -2757,6 +2854,94 @@ func TestUpgradeRequestIdleTimeout(t *testing.T) {
 			}
 		}
 		waitReleased(t, ps)
+	})
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestUpgradeAbortedBeforeHandoverIsRejected(t *testing.T) {
+	upstream := startTCPListener(t, func(c net.Conn) {
+		_, _ = http.ReadRequest(bufio.NewReader(c))
+		_, _ = io.WriteString(c, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+		_, _ = io.Copy(io.Discard, c)
+	})
+
+	for _, tc := range []struct {
+		name  string
+		idle  time.Duration
+		abort func(*proxyServer)
+		want  int
+	}{
+		{"shutdown", 30 * time.Second, (*proxyServer).closeActiveTunnels, http.StatusServiceUnavailable},
+		{"shutdown without idle timeout", 0, (*proxyServer).closeActiveTunnels, http.StatusServiceUnavailable},
+		{"idle timeout", 40 * time.Millisecond, func(*proxyServer) {}, http.StatusBadGateway},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ps := newProxyServer(config{
+				Domains:              []string{"proxy.test.local"},
+				AllowNoAuth:          true,
+				AllowPrivateIPs:      true,
+				UpstreamDialTimeout:  5 * time.Second,
+				TunnelIdleTimeout:    tc.idle,
+				MaxConcurrentTunnels: 4,
+			}, nil)
+			// Hold the upstream's 101 back until the request has been aborted.
+			ps.httpProxy.Transport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				resp, err := ps.transport.RoundTrip(r)
+				tc.abort(ps)
+				<-r.Context().Done()
+				return resp, err
+			})
+			srv := httptest.NewServer(http.HandlerFunc(ps.handle))
+			defer srv.Close()
+
+			conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+			if err != nil {
+				t.Fatalf("dial proxy: %v", err)
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+			_, _ = fmt.Fprintf(conn, "GET http://%[1]s/ws HTTP/1.1\r\nHost: %[1]s\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n", upstream.Addr())
+			resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+			if err != nil {
+				t.Fatalf("read response: %v", err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != tc.want {
+				t.Fatalf("expected %d for an Upgrade aborted before the handover, got %d", tc.want, resp.StatusCode)
+			}
+		})
+	}
+
+	t.Run("watchdog that already fired is not reported as stopped", func(t *testing.T) {
+		var act tunnelActivity
+		fired, release := make(chan struct{}), make(chan struct{})
+		stop := act.startWatchdog(20*time.Millisecond, func() { close(fired); <-release })
+		defer close(release)
+		<-fired // onTimeout is still running, so the abort has not happened yet
+		if stop() {
+			t.Fatal("stop reported success although the timeout had already fired")
+		}
+		if stop := act.startWatchdog(time.Minute, func() {}); !stop() {
+			t.Fatal("stop reported failure for a watchdog that had not fired")
+		}
+
+		ps := newProxyServer(config{Domains: []string{"proxy.test.local"}, AllowNoAuth: true, TunnelIdleTimeout: time.Minute, MaxConcurrentTunnels: 1}, nil)
+		state := &httpReqState{isUpgrade: true, stopIdle: stop}
+		req := httptest.NewRequest(http.MethodGet, "http://upstream.test/ws", nil)
+		req = req.WithContext(context.WithValue(req.Context(), httpReqStateCtxKey{}, state))
+		req.Header.Set("Upgrade", "websocket")
+		err := ps.httpProxy.ModifyResponse(&http.Response{
+			StatusCode: http.StatusSwitchingProtocols,
+			Header:     http.Header{"Connection": {"Upgrade"}, "Upgrade": {"websocket"}},
+			Body:       http.NoBody,
+			Request:    req,
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected the 101 to be rejected once the watchdog has fired, got %v", err)
+		}
 	})
 }
 

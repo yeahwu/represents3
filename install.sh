@@ -114,12 +114,12 @@ get_env_val() {
     local file="${CONFIG_DIR}/env"
     [[ -r "$file" ]] || return 0
 
-    local line val
+    local line raw val
     line=$(grep -E "^(export[[:space:]]+)?${key}=" "$file" | tail -n 1 || true)
     [[ -n "$line" ]] || return 0
 
-    val="${line#*=}"
-    val="${val#"${val%%[![:space:]]*}"}"
+    raw="${line#*=}"
+    val="${raw#"${raw%%[![:space:]]*}"}"
 
     if [[ "${val:0:1}" == '"' ]]; then
         local i=1 len=${#val} ch out=""
@@ -148,7 +148,7 @@ get_env_val() {
     fi
 
     # Only strip inline # comments preceded by whitespace; keep any # inside the password
-    val=$(printf '%s' "$val" | sed -E 's/[[:space:]]+#.*$//; s/[[:space:]]+$//')
+    val=$(printf '%s' "$raw" | sed -E 's/[[:space:]]+#.*$//; s/^[[:space:]]+//; s/[[:space:]]+$//')
     printf '%s' "$val"
 }
 
@@ -162,11 +162,25 @@ validate_domains() {
         if [[ ! "$d" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]]; then
             return 1
         fi
+        # The last label must contain a letter; this rejects IPv4 addresses, which ACME TLS does not support
+        if [[ ! "${d##*.}" =~ [A-Za-z] ]]; then
+            return 1
+        fi
         if [[ "${d,,}" == "example.com" || "${d,,}" == *.example.com ]]; then
             return 1
         fi
     done
     return 0
+}
+
+# Same reserved domains as the binary, which refuses to start with them
+validate_email() {
+    local email="$1" domain
+    [[ "$email" =~ ^[^@]+@[^@]+\.[^@]+$ ]] || return 1
+    domain="${email##*@}"
+    domain="${domain,,}"
+    while [[ "$domain" == *. ]]; do domain="${domain%.}"; done
+    [[ ! "$domain" =~ (^|\.)example\.(com|org|net)$ ]]
 }
 
 validate_port() {
@@ -326,19 +340,21 @@ download_and_install() {
         exit 1
     fi
 
-    # If the release includes SHA256SUMS.txt, strictly verify integrity
-    if curl -fsSL -o "$tmp_sums" "$sums_url" 2>/dev/null && [[ -s "$tmp_sums" ]]; then
-        if command -v sha256sum &>/dev/null; then
-            info "Verifying SHA-256 checksum..."
-            if ! (cd "$TMP_DIR" && awk -v f="$asset_name" '$2 == f || $2 == "*" f { print; found=1 } END { exit !found }' SHA256SUMS.txt | sha256sum -c - --status); then
-                error "SHA-256 verification of the binary failed; installation aborted!"
-                exit 1
-            fi
-            info "SHA-256 verification passed"
-        fi
-    else
-        warn "SHA256SUMS.txt not found; skipping hash verification"
+    # Every release includes SHA256SUMS.txt; never install an unverified binary
+    if ! command -v sha256sum &>/dev/null; then
+        error "sha256sum not found; please install coreutils and try again"
+        exit 1
     fi
+    if ! curl -fsSL -o "$tmp_sums" "$sums_url" || [[ ! -s "$tmp_sums" ]]; then
+        error "Could not download SHA256SUMS.txt, so the binary cannot be verified; installation aborted! Please try again later"
+        exit 1
+    fi
+    info "Verifying SHA-256 checksum..."
+    if ! (cd "$TMP_DIR" && awk -v f="$asset_name" '$2 == f || $2 == "*" f { print; found=1 } END { exit !found }' SHA256SUMS.txt | sha256sum -c - --status); then
+        error "SHA-256 verification of the binary failed; installation aborted!"
+        exit 1
+    fi
+    info "SHA-256 verification passed"
 
     chmod 0755 "$tmp_bin"
 
@@ -453,10 +469,10 @@ configure() {
         if [[ -z "$acme_email" ]]; then
             break
         fi
-        if [[ "$acme_email" =~ ^[^@]+@[^@]+\.[^@]+$ ]] && [[ "${acme_email,,}" != *@example.com ]]; then
+        if validate_email "$acme_email"; then
             break
         fi
-        warn "Invalid email format or reserved domain example.com used; re-enter it or press Enter to leave empty"
+        warn "Invalid email format or reserved example.com/.org/.net domain used; re-enter it or press Enter to leave empty"
     done
 
     # Fixed username + random 16-character password
@@ -631,17 +647,18 @@ show_info() {
     echo -e "  Domain:       ${GREEN}${domain}${PLAIN}"
     echo -e "  HTTPS port:   ${GREEN}${port}${PLAIN} (HTTP/2 & HTTP/1.1)"
     echo -e "  ACME port 80: ${GREEN}${listen_http:-:80}${PLAIN}"
-    echo -e "  Username:     ${GREEN}${proxy_user}${PLAIN}"
-    echo -e "  Password:     ${GREEN}${proxy_pass}${PLAIN}"
+    # Print credentials with %s: echo -e would interpret backslashes in them
+    printf '  Username:     %b%s%b\n' "$GREEN" "$proxy_user" "$PLAIN"
+    printf '  Password:     %b%s%b\n' "$GREEN" "$proxy_pass" "$PLAIN"
     echo ""
     echo -e "  ${YELLOW}Quantumult X node config:${PLAIN}"
-    echo -e "  http=${primary_domain}:${port}, username=${csv_user}, password=${csv_pass}, over-tls=true, tls-verification=true, tls-host=${primary_domain}, udp-relay=false, tls13=true, tag=${tag}"
+    printf '%s\n' "  http=${primary_domain}:${port}, username=${csv_user}, password=${csv_pass}, over-tls=true, tls-verification=true, tls-host=${primary_domain}, udp-relay=false, tls13=true, tag=${tag}"
     echo ""
     echo -e "  ${YELLOW}Surge / Loon node config:${PLAIN}"
-    echo -e "  ${tag} = https, ${primary_domain}, ${port}, ${csv_user}, ${csv_pass}, sni=${primary_domain}, tls13=true"
+    printf '%s\n' "  ${tag} = https, ${primary_domain}, ${port}, ${csv_user}, ${csv_pass}, sni=${primary_domain}, tls13=true"
     echo ""
     echo -e "  ${YELLOW}Clash / Mihomo node config:${PLAIN}"
-    echo -e "  - { name: \"${tag}\", type: http, server: \"${primary_domain}\", port: ${port}, username: \"${yaml_user}\", password: \"${yaml_pass}\", tls: true, sni: \"${primary_domain}\" }"
+    printf '%s\n' "  - { name: \"${tag}\", type: http, server: \"${primary_domain}\", port: ${port}, username: \"${yaml_user}\", password: \"${yaml_pass}\", tls: true, sni: \"${primary_domain}\" }"
     echo ""
     echo -e "  ${YELLOW}Command-line HTTP/2 connectivity test:${PLAIN}"
     echo -e "  curl -I --proxy-http2 -x 'https://${url_user}:${url_pass}@${primary_domain}:${port}' https://www.cloudflare.com"
