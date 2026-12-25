@@ -68,6 +68,16 @@ Or pass variables inline:
 PROXY_DOMAINS=proxy.yourdomain.com PROXY_USER=proxyuser PROXY_PASS='your-strong-password' ./represents3
 ```
 
+## Install with Script (Linux)
+
+Generates node configs ready to import into Quantumult X, Surge / Loon, and Clash / Mihomo.
+
+Requires a Linux server with systemd, root access, and a domain whose DNS points to the server:
+
+```bash
+curl -fsSL -O https://raw.githubusercontent.com/yeahwu/represents3/main/install.sh && bash install.sh
+```
+
 ## Run with Docker
 
 ```bash
