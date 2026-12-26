@@ -1,5 +1,7 @@
 # represents3
 
+English | [简体中文](README.zh-CN.md)
+
 A lightweight, high-performance HTTPS forward proxy written in Go, supporting both **HTTP/2** and **HTTP/1.1**.
 
 - **HTTP/2 & HTTP/1.1 proxy** — multiplexed `CONNECT` tunnels, plain HTTP forwarding, and WebSocket support
