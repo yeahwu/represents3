@@ -508,7 +508,7 @@ LISTEN_HTTPS=:${https_port}
 
 # Connection and concurrency tuning
 UPSTREAM_DIAL_TIMEOUT=10s
-TUNNEL_IDLE_TIMEOUT=5m
+TUNNEL_IDLE_TIMEOUT=1h
 MAX_CONCURRENT_TUNNELS=4096
 
 # Logging: LOG_LEVEL=debug|info|warn|error, LOG_FORMAT=text|json

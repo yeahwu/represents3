@@ -38,7 +38,6 @@ import (
 const (
 	letsEncryptStagingDirectory = "https://acme-staging-v02.api.letsencrypt.org/directory"
 
-	copyBufSize           = 32 * 1024
 	transportBufSize      = 32 * 1024
 	maxHeaderBytes        = 64 * 1024
 	halfCloseDrainTimeout = 10 * time.Second
@@ -63,7 +62,15 @@ const (
 	dnsCacheTTL        = 60 * time.Second
 	dnsCacheStaleTTL   = 60 * time.Second // still served after dnsCacheTTL while a refresh runs in the background
 	dnsNegCacheTTL     = 5 * time.Second
+	dnsPartialTTL      = 5 * time.Second // answers that arrived without their AAAA records
 	dnsCacheMaxEntries = 4096
+
+	dnsRetryDelay      = 1 * time.Second       // Go's resolver itself waits 5s before it resends a lost query
+	dnsResolutionDelay = 50 * time.Millisecond // extra time for AAAA once A is in (RFC 8305)
+	dnsFamilyWait      = 3 * time.Second       // extra time for the other family in any other case
+
+	addrPreferenceTTL = 10 * time.Minute // how long dials remember which address or family worked
+	v6LossLimit       = 3
 )
 
 var (
@@ -95,20 +102,49 @@ func init() {
 	}
 }
 
-var copyBufPool = sync.Pool{
+// Tunnel buffers grow and shrink with the traffic: a tunnel blocked on a read keeps
+// its buffer, so an idle one should only hold a small one.
+var (
+	copyBufSizes = [...]int{4 << 10, 16 << 10, 64 << 10}
+	copyBufPools [len(copyBufSizes)]sync.Pool
+)
+
+func getCopyBuf(tier int) *[]byte {
+	if bp, ok := copyBufPools[tier].Get().(*[]byte); ok {
+		return bp
+	}
+	b := make([]byte, copyBufSizes[tier])
+	return &b
+}
+
+// nextCopyTier picks the buffer for the read after one that returned n bytes. A full
+// buffer moves one size up. A short read means the source is drained and the next
+// read may block, so the largest buffer is never kept across one.
+func nextCopyTier(tier, n int) int {
+	switch {
+	case n == copyBufSizes[tier]:
+		return min(tier+1, len(copyBufSizes)-1)
+	case n < copyBufSizes[0]:
+		return 0
+	default:
+		return 1
+	}
+}
+
+var httpBufPool = sync.Pool{
 	New: func() any {
-		b := make([]byte, copyBufSize)
+		b := make([]byte, transportBufSize)
 		return &b
 	},
 }
 
 type reverseProxyBufPool struct{}
 
-func (reverseProxyBufPool) Get() []byte { return *copyBufPool.Get().(*[]byte) }
+func (reverseProxyBufPool) Get() []byte { return *httpBufPool.Get().(*[]byte) }
 func (reverseProxyBufPool) Put(b []byte) {
-	if cap(b) >= copyBufSize {
-		b = b[:copyBufSize]
-		copyBufPool.Put(&b)
+	if cap(b) >= transportBufSize {
+		b = b[:transportBufSize]
+		httpBufPool.Put(&b)
 	}
 }
 
@@ -151,6 +187,7 @@ type proxyServer struct {
 	authHash        [32]byte // SHA-256 of base64("user:pass")
 	authGuard       *authLimiter
 	idleTimeout     time.Duration
+	drainTimeout    time.Duration
 	tunnelSem       chan struct{}
 	tunnelWG        sync.WaitGroup
 	closingMu       sync.Mutex
@@ -317,10 +354,12 @@ func (l *authLimiter) sweepShardLocked(s *authShard, now time.Time) {
 }
 
 type dnsEntry struct {
-	addrs     []netip.Addr
-	negErr    error
-	freshAt   time.Time
-	expiresAt time.Time
+	addrs          []netip.Addr
+	negErr         error
+	freshAt        time.Time
+	expiresAt      time.Time
+	preferred      netip.Addr // set by promote, valid until preferredUntil
+	preferredUntil time.Time
 }
 
 type dnsCall struct {
@@ -334,38 +373,156 @@ type dnsCache struct {
 	mu       sync.Mutex
 	entries  map[string]dnsEntry
 	inflight map[string]*dnsCall
+
+	v6Losses     atomic.Int32 // races lost by IPv6 since it last won one
+	v6AvoidUntil atomic.Int64 // Unix nanoseconds
 }
 
 var (
-	v6ProbeUnix atomic.Int64
-	v6Available atomic.Bool
+	routeProbeUnix     atomic.Int64
+	v4Routed, v6Routed atomic.Bool
 )
 
-// defaultDNSNetwork skips AAAA lookups on hosts without an IPv6 route. Dialing UDP
-// sends no packets, it only checks the routing table. Concurrent callers may probe
-// twice, which is harmless; letting only one of them probe would make the others
-// read v6Available before it is set.
-func defaultDNSNetwork() string {
+// routedFamilies reports which address families this host has a route for. Dialing
+// UDP sends no packets, it only checks the routing table. Concurrent callers may
+// probe twice, which is harmless; letting only one of them probe would make the
+// others read the results before they are set.
+func routedFamilies() (v4, v6 bool) {
 	now := time.Now().Unix()
-	if prev := v6ProbeUnix.Load(); prev == 0 || now-prev >= 60 {
-		c, err := net.Dial("udp6", "[2606:4700:4700::1111]:53")
-		if err == nil {
-			_ = c.Close()
+	if prev := routeProbeUnix.Load(); prev == 0 || now-prev >= 60 {
+		v4Routed.Store(hasRoute("udp4", "1.1.1.1:53"))
+		v6Routed.Store(hasRoute("udp6", "[2606:4700:4700::1111]:53"))
+		routeProbeUnix.Store(now)
+	}
+	return v4Routed.Load(), v6Routed.Load()
+}
+
+func hasRoute(network, addr string) bool {
+	c, err := net.Dial(network, addr)
+	if err != nil {
+		return false
+	}
+	_ = c.Close()
+	return true
+}
+
+type lookupIPFunc func(ctx context.Context, network, host string) ([]netip.Addr, error)
+
+type dnsAnswer struct {
+	addrs []netip.Addr
+	err   error
+}
+
+// errPartialAnswer accompanies usable addresses when one family was still missing.
+var errPartialAnswer = errors.New("incomplete DNS answer")
+
+// hostResolver keeps a lost or unanswered DNS query from stalling a connection. It
+// asks again after retryDelay, and it queries A and AAAA separately so that one
+// missing answer does not hold up the other.
+type hostResolver struct {
+	primary    lookupIPFunc
+	backup     lookupIPFunc // needs its own net.Resolver: one resolver merges identical lookups
+	routes     func() (v4, v6 bool)
+	retryDelay time.Duration
+}
+
+func newHostResolver() *hostResolver {
+	return &hostResolver{
+		primary:    net.DefaultResolver.LookupNetIP,
+		backup:     new(net.Resolver).LookupNetIP,
+		routes:     routedFamilies,
+		retryDelay: dnsRetryDelay,
+	}
+}
+
+// lookup skips AAAA on hosts without an IPv6 route.
+func (h *hostResolver) lookup(ctx context.Context, host string) ([]netip.Addr, error) {
+	v4, v6 := h.routes()
+	if !v6 {
+		return h.lookupFamily(ctx, "ip4", host)
+	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	start := func(network string) <-chan dnsAnswer {
+		ch := make(chan dnsAnswer, 1)
+		go func() {
+			addrs, err := h.lookupFamily(ctx, network, host)
+			ch <- dnsAnswer{addrs, err}
+		}()
+		return ch
+	}
+
+	var (
+		a, aaaa     dnsAnswer
+		aCh, aaaaCh = start("ip4"), start("ip6")
+		cutoff      <-chan time.Time
+	)
+	for aCh != nil || aaaaCh != nil {
+		select {
+		case a = <-aCh:
+			aCh = nil
+			if len(a.addrs) > 0 {
+				// IPv4 alone is only good enough if this host can use it.
+				wait := dnsFamilyWait
+				if v4 {
+					wait = dnsResolutionDelay
+				}
+				cutoff = time.After(wait)
+			}
+		case aaaa = <-aaaaCh:
+			aaaaCh = nil
+			if len(aaaa.addrs) > 0 {
+				cutoff = time.After(dnsFamilyWait)
+			}
+		case <-cutoff:
+			return append(aaaa.addrs, a.addrs...), errPartialAnswer
 		}
-		v6Available.Store(err == nil)
-		v6ProbeUnix.Store(now)
 	}
-	if v6Available.Load() {
-		return "ip"
+	if addrs := append(aaaa.addrs, a.addrs...); len(addrs) > 0 {
+		return addrs, nil
 	}
-	return "ip4"
+	// "Not found" is cached, so report it only if both families agree.
+	if isDNSNotFound(a.err) && aaaa.err != nil {
+		return nil, aaaa.err
+	}
+	return nil, a.err
+}
+
+func (h *hostResolver) lookupFamily(ctx context.Context, network, host string) ([]netip.Addr, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	answers := make(chan dnsAnswer, 2)
+	query := func(lookup lookupIPFunc) {
+		go func() {
+			addrs, err := lookup(ctx, network, host)
+			answers <- dnsAnswer{addrs, err}
+		}()
+	}
+	query(h.primary)
+	retry := time.NewTimer(h.retryDelay)
+	defer retry.Stop()
+	for pending := 1; ; {
+		select {
+		case ans := <-answers:
+			if pending--; pending == 0 || ans.err == nil || isDNSNotFound(ans.err) {
+				return ans.addrs, ans.err
+			}
+		case <-retry.C:
+			pending++
+			query(h.backup)
+		}
+	}
+}
+
+func isDNSNotFound(err error) bool {
+	var dnsErr *net.DNSError
+	return errors.As(err, &dnsErr) && dnsErr.IsNotFound && !dnsErr.IsTemporary && !dnsErr.IsTimeout
 }
 
 func newDNSCache(lookupFn func(ctx context.Context, host string) ([]netip.Addr, error)) *dnsCache {
 	if lookupFn == nil {
-		lookupFn = func(ctx context.Context, host string) ([]netip.Addr, error) {
-			return net.DefaultResolver.LookupNetIP(ctx, defaultDNSNetwork(), host)
-		}
+		lookupFn = newHostResolver().lookup
 	}
 	return &dnsCache{
 		lookupFn: lookupFn,
@@ -414,6 +571,16 @@ func interleaveAddrs(raw []netip.Addr, preferV6 bool) []netip.Addr {
 		}
 	}
 	return out
+}
+
+// preferAddr moves ip to the front, or only its address family if ip itself is gone.
+func preferAddr(addrs []netip.Addr, ip netip.Addr) []netip.Addr {
+	i := slices.Index(addrs, ip)
+	if i < 0 {
+		return interleaveAddrs(addrs, ip.Is6())
+	}
+	rest := slices.Delete(slices.Clone(addrs), i, i+1)
+	return append([]netip.Addr{ip}, interleaveAddrs(rest, !ip.Is6())...)
 }
 
 // lookup also reports whether the answer came from the cache. Stale entries are
@@ -467,9 +634,14 @@ func (c *dnsCache) resolve(host, key string, timeout time.Duration, call *dnsCal
 	rawAddrs, err := c.lookupFn(lookupCtx, host)
 	cancel()
 
+	freshTTL := dnsCacheTTL
+	if errors.Is(err, errPartialAnswer) {
+		// Good enough to connect; look for the missing records again soon.
+		freshTTL, err = dnsPartialTTL, nil
+	}
 	var addrs []netip.Addr
 	if err == nil {
-		addrs = interleaveAddrs(rawAddrs, true)
+		addrs = interleaveAddrs(rawAddrs, !c.avoidV6())
 		if len(addrs) == 0 {
 			err = &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
 		}
@@ -480,22 +652,23 @@ func (c *dnsCache) resolve(host, key string, timeout time.Duration, call *dnsCal
 	fin := time.Now()
 	if err == nil {
 		c.evictIfFullLocked(key, fin)
-		freshUntil := fin.Add(dnsCacheTTL)
-		c.entries[key] = dnsEntry{
-			addrs:     addrs,
-			freshAt:   freshUntil,
-			expiresAt: freshUntil.Add(dnsCacheStaleTTL),
+		e := dnsEntry{
+			freshAt:   fin.Add(freshTTL),
+			expiresAt: fin.Add(dnsCacheTTL + dnsCacheStaleTTL),
 		}
-	} else {
-		var dnsErr *net.DNSError
-		if errors.As(err, &dnsErr) && dnsErr.IsNotFound && !dnsErr.IsTemporary && !dnsErr.IsTimeout {
-			c.evictIfFullLocked(key, fin)
-			negUntil := fin.Add(dnsNegCacheTTL)
-			c.entries[key] = dnsEntry{
-				negErr:    err,
-				freshAt:   negUntil,
-				expiresAt: negUntil,
-			}
+		if old := c.entries[key]; fin.Before(old.preferredUntil) {
+			e.preferred, e.preferredUntil = old.preferred, old.preferredUntil
+			addrs = preferAddr(addrs, old.preferred)
+		}
+		e.addrs = addrs
+		c.entries[key] = e
+	} else if isDNSNotFound(err) {
+		c.evictIfFullLocked(key, fin)
+		negUntil := fin.Add(dnsNegCacheTTL)
+		c.entries[key] = dnsEntry{
+			negErr:    err,
+			freshAt:   negUntil,
+			expiresAt: negUntil,
 		}
 	}
 	c.mu.Unlock()
@@ -524,7 +697,7 @@ func (c *dnsCache) evictIfFullLocked(key string, now time.Time) {
 }
 
 // promote moves the address that just worked to the front, so later dials do not
-// wait for an unreachable address family first.
+// wait for an unreachable one first. Refreshes keep that order for a while.
 func (c *dnsCache) promote(host string, preferred netip.Addr) {
 	preferred = preferred.Unmap()
 	key := dnsKey(host)
@@ -534,10 +707,29 @@ func (c *dnsCache) promote(host string, preferred netip.Addr) {
 	if !ok || len(e.addrs) <= 1 || e.addrs[0] == preferred || !slices.Contains(e.addrs, preferred) {
 		return
 	}
-	rest := slices.DeleteFunc(slices.Clone(e.addrs), func(a netip.Addr) bool { return a == preferred })
-	e.addrs = append([]netip.Addr{preferred}, interleaveAddrs(rest, !preferred.Is6())...)
+	e.addrs = preferAddr(e.addrs, preferred)
+	e.preferred, e.preferredUntil = preferred, time.Now().Add(addrPreferenceTTL)
 	c.entries[key] = e
 }
+
+// recordRace notes whether IPv6 works on this server at all. If it has a route that
+// leads nowhere, every dial to a new name would wait happyEyeballsDelay for nothing.
+func (c *dnsCache) recordRace(first, winner netip.Addr) {
+	switch {
+	case winner.Is6():
+		if c.v6Losses.Load() != 0 {
+			c.v6Losses.Store(0)
+			c.v6AvoidUntil.Store(0)
+		}
+	case first.Is6():
+		if c.v6Losses.Add(1) >= v6LossLimit {
+			c.v6AvoidUntil.Store(time.Now().Add(addrPreferenceTTL).UnixNano())
+		}
+	}
+}
+
+// avoidV6 reports whether IPv4 should be tried first for now; IPv6 stays the fallback.
+func (c *dnsCache) avoidV6() bool { return time.Now().UnixNano() < c.v6AvoidUntil.Load() }
 
 func main() {
 	var (
@@ -596,7 +788,7 @@ func main() {
 	httpsSrv := &http.Server{
 		Handler:           http.HandlerFunc(ps.handle),
 		ReadHeaderTimeout: 15 * time.Second,
-		IdleTimeout:       max(cfg.TunnelIdleTimeout*2, 10*time.Minute),
+		IdleTimeout:       10 * time.Minute, // connections without any open request or tunnel
 		MaxHeaderBytes:    maxHeaderBytes,
 		ErrorLog:          httpErrLog,
 		TLSConfig:         tlsCfg,
@@ -822,6 +1014,7 @@ func newProxyServer(cfg config, httpErrLog *log.Logger) *proxyServer {
 		selfHosts:       selfHosts,
 		selfIPs:         collectSelfIPs(),
 		idleTimeout:     cfg.TunnelIdleTimeout,
+		drainTimeout:    halfCloseDrainTimeout,
 		tunnelSem:       make(chan struct{}, cfg.MaxConcurrentTunnels),
 		forceCtx:        forceCtx,
 		forceCancel:     forceCancel,
@@ -1081,6 +1274,9 @@ func (p *proxyServer) dialAddrs(ctx context.Context, network, port string, addrs
 	if len(usable) == 1 {
 		ip := usable[0]
 		conn, err := p.dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		if err == nil {
+			p.dns.recordRace(ip, ip)
+		}
 		return conn, ip, err
 	}
 
@@ -1136,6 +1332,7 @@ func (p *proxyServer) dialAddrs(ctx context.Context, network, port string, addrs
 		case res := <-resCh:
 			inflight--
 			if res.err == nil {
+				p.dns.recordRace(usable[0], res.ip)
 				return res.conn, res.ip, nil
 			}
 			if firstErr == nil {
@@ -1453,14 +1650,39 @@ func (p *proxyServer) handleConnectH1(w http.ResponseWriter, r *http.Request, ds
 		}
 	}
 
-	p.pipeTunnel(r, dst, target, start, clientReader, clientConn,
+	upload := &drainReader{Reader: clientReader, conn: clientConn, timeout: p.drainTimeout}
+	p.pipeTunnel(r, dst, target, start, upload, clientConn,
 		func() { _ = clientConn.Close(); _ = dst.Close() },
 		func() {
-			// Half-close, then give the client a limited time to finish its upload.
+			// Half-close, then let the client finish its upload.
 			closeWrite(clientConn)
-			_ = clientConn.SetReadDeadline(time.Now().Add(halfCloseDrainTimeout))
+			upload.startDrain()
 		},
 	)
+}
+
+// drainReader reads a client's upload. Once draining, the client may keep sending
+// for as long as it likes but must not pause for longer than timeout.
+type drainReader struct {
+	io.Reader
+	conn     net.Conn
+	timeout  time.Duration
+	draining atomic.Bool
+}
+
+// startDrain also puts the deadline on a Read that is already blocked.
+func (d *drainReader) startDrain() {
+	d.draining.Store(true)
+	d.extend()
+}
+
+func (d *drainReader) extend() { _ = d.conn.SetReadDeadline(time.Now().Add(d.timeout)) }
+
+func (d *drainReader) Read(p []byte) (int, error) {
+	if d.draining.Load() {
+		d.extend()
+	}
+	return d.Reader.Read(p)
 }
 
 // pipeTunnel copies both directions until they are done. abort tears down both
@@ -1830,18 +2052,18 @@ func (a *tunnelActivity) startWatchdog(idleTimeout time.Duration, onTimeout func
 	}
 }
 
-// copyStream copies src to dst through a pooled buffer, recording progress on
-// slot (nil when idle tracking is off). EOF from src is a clean finish.
+// copyStream copies src to dst through pooled buffers, recording progress on slot
+// (nil when idle tracking is off). EOF from src is a clean finish.
 func copyStream(dst io.Writer, src io.Reader, slot *activitySlot) (int64, error) {
-	bp := copyBufPool.Get().(*[]byte)
-	defer copyBufPool.Put(bp)
-	buf := *bp
+	tier := 0
+	bp := getCopyBuf(tier)
+	defer func() { copyBufPools[tier].Put(bp) }()
 
 	var total int64
 	for {
-		nr, rerr := src.Read(buf)
+		nr, rerr := src.Read(*bp)
 		if nr > 0 {
-			nw, werr := slot.writeTo(dst, buf[:nr])
+			nw, werr := slot.writeTo(dst, (*bp)[:nr])
 			total += int64(nw)
 			if werr != nil {
 				return total, werr
@@ -1855,6 +2077,10 @@ func copyStream(dst io.Writer, src io.Reader, slot *activitySlot) (int64, error)
 				rerr = nil
 			}
 			return total, rerr
+		}
+		if next := nextCopyTier(tier, nr); next != tier {
+			copyBufPools[tier].Put(bp)
+			tier, bp = next, getCopyBuf(next)
 		}
 	}
 }
@@ -2253,7 +2479,7 @@ func loadConfig() (config, error) {
 		ListenHTTP:           strEnv("LISTEN_HTTP", ":80"),
 		ListenHTTPS:          strEnv("LISTEN_HTTPS", ":443"),
 		UpstreamDialTimeout:  10 * time.Second,
-		TunnelIdleTimeout:    5 * time.Minute,
+		TunnelIdleTimeout:    time.Hour,
 		MaxConcurrentTunnels: 4096,
 		LogLevel:             strEnv("LOG_LEVEL", "info"),
 		LogFormat:            strEnv("LOG_FORMAT", "text"),

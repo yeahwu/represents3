@@ -6,10 +6,12 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	mathrand "math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +19,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1736,7 +1739,13 @@ func TestDialUpstreamIgnoresDNSAnswerOrder(t *testing.T) {
 				return ctx.Err()
 			}
 		})
-		ps.dns.promote(host, v4) // cached order is now v4, v6; a refresh returns v6, v4
+		// Cached order is now v4, v6. Forget the preference so that a refresh returns v6, v4.
+		ps.dns.promote(host, v4)
+		ps.dns.mu.Lock()
+		e := ps.dns.entries[host]
+		e.preferredUntil = time.Time{}
+		ps.dns.entries[host] = e
+		ps.dns.mu.Unlock()
 
 		c, err := ps.dialUpstream(context.Background(), "tcp", target)
 		if err != nil {
@@ -2969,4 +2978,489 @@ func TestDNSCacheRefreshDoesNotEvictWhenFull(t *testing.T) {
 	if _, ok := c.entries["new.example"]; !ok || len(c.entries) != dnsCacheMaxEntries {
 		t.Fatalf("expected new key inserted at capacity, have %d entries", len(c.entries))
 	}
+}
+
+// testTunnel is an open CONNECT tunnel, independent of the protocol that carries it.
+type testTunnel struct {
+	io.Reader
+	io.Writer
+	closeWrite func() error
+}
+
+// openTestTunnel opens a tunnel over a new "HTTP/1.1" or "HTTP/2" proxy connection.
+func openTestTunnel(t *testing.T, srv *httptest.Server, proto, target string) *testTunnel {
+	t.Helper()
+	addr := srv.Listener.Addr().String()
+	auth := basicAuthHeader("alice", "s3cr#tPass")
+
+	if proto == "HTTP/2" {
+		pr, pw := io.Pipe()
+		resp, err := dialH2ClientConn(t, addr, nil).RoundTrip(&http.Request{
+			Method: http.MethodConnect,
+			URL:    &url.URL{Scheme: "https", Host: target},
+			Host:   target,
+			Header: http.Header{"Proxy-Authorization": []string{auth}},
+			Body:   pr,
+		})
+		if err != nil {
+			t.Fatalf("%s CONNECT %s: %v", proto, target, err)
+		}
+		t.Cleanup(func() { _ = pw.Close(); _ = resp.Body.Close() })
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s CONNECT %s: status %d", proto, target, resp.StatusCode)
+		}
+		return &testTunnel{Reader: resp.Body, Writer: pw, closeWrite: pw.Close}
+	}
+
+	conn, err := tls.Dial("tcp", addr, &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"http/1.1"}})
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	if _, err := fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: %s\r\n\r\n", target, target, auth); err != nil {
+		t.Fatalf("write CONNECT: %v", err)
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		t.Fatalf("%s CONNECT %s: %v", proto, target, err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("%s CONNECT %s: status %d", proto, target, resp.StatusCode)
+	}
+	return &testTunnel{Reader: br, Writer: conn, closeWrite: conn.CloseWrite}
+}
+
+func forEachProtocol(t *testing.T, fn func(t *testing.T, proto string)) {
+	for _, proto := range []string{"HTTP/1.1", "HTTP/2"} {
+		t.Run(proto, func(t *testing.T) { t.Parallel(); fn(t, proto) })
+	}
+}
+
+func startEchoUpstream(t *testing.T) (port string) {
+	t.Helper()
+	ln := startTCPListener(t, func(c net.Conn) { _, _ = io.Copy(c, c) })
+	_, port, _ = net.SplitHostPort(ln.Addr().String())
+	return port
+}
+
+func expectEcho(t *testing.T, tun *testTunnel, msg string) {
+	t.Helper()
+	if _, err := io.WriteString(tun, msg); err != nil {
+		t.Fatalf("write to tunnel: %v", err)
+	}
+	got := make([]byte, len(msg))
+	if _, err := io.ReadFull(tun, got); err != nil || string(got) != msg {
+		t.Fatalf("echo through tunnel: got (%q, %v), want %q", got, err, msg)
+	}
+}
+
+const dnsTypeAAAA = 28
+
+// startFakeDNS answers every name with 127.0.0.1 and ::1 unless drop, which gets the
+// query type and how often that type was asked for, tells it to stay silent. Each
+// call of the returned function makes a resolver that uses this server.
+func startFakeDNS(t *testing.T, drop func(qtype uint16, nth int) bool) func() *net.Resolver {
+	t.Helper()
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen udp: %v", err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	go func() {
+		seen := make(map[uint16]int)
+		buf := make([]byte, 1500)
+		for {
+			n, from, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			end := 12 // the question follows the header
+			for end < n && buf[end] != 0 {
+				end += int(buf[end]) + 1
+			}
+			if end += 5; end > n {
+				continue
+			}
+			qtype := binary.BigEndian.Uint16(buf[end-4:])
+			seen[qtype]++
+			if drop(qtype, seen[qtype]) {
+				continue
+			}
+			ip := netip.MustParseAddr("127.0.0.1")
+			if qtype == dnsTypeAAAA {
+				ip = netip.IPv6Loopback()
+			}
+			reply := append([]byte{buf[0], buf[1], 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0}, buf[12:end]...)
+			reply = append(reply, 0xc0, 12) // name: pointer to the question
+			reply = binary.BigEndian.AppendUint16(reply, qtype)
+			reply = append(reply, 0, 1, 0, 0, 0, 60)
+			reply = binary.BigEndian.AppendUint16(reply, uint16(len(ip.AsSlice())))
+			_, _ = pc.WriteTo(append(reply, ip.AsSlice()...), from)
+		}
+	}()
+	return func() *net.Resolver {
+		return &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "udp4", pc.LocalAddr().String())
+		}}
+	}
+}
+
+func dualStack() (v4, v6 bool) { return true, true }
+
+func TestConnectSurvivesLostDNSQueries(t *testing.T) {
+	port := startEchoUpstream(t)
+	cases := map[string]func(qtype uint16, nth int) bool{
+		"first queries lost":  func(_ uint16, nth int) bool { return nth == 1 },
+		"AAAA never answered": func(qtype uint16, _ int) bool { return qtype == dnsTypeAAAA },
+	}
+	for name, drop := range cases {
+		t.Run(name, func(t *testing.T) {
+			forEachProtocol(t, func(t *testing.T, proto string) {
+				ps, srv := startTestProxy(t, true)
+				newResolver := startFakeDNS(t, drop)
+				ps.dns = newDNSCache((&hostResolver{
+					primary:    newResolver().LookupNetIP,
+					backup:     newResolver().LookupNetIP,
+					routes:     dualStack,
+					retryDelay: 100 * time.Millisecond,
+				}).lookup)
+
+				start := time.Now()
+				expectEcho(t, openTestTunnel(t, srv, proto, "lossy.example.test:"+port), "ping")
+				// Go's resolver alone needs 5s to resend a query.
+				if elapsed := time.Since(start); elapsed > 3*time.Second {
+					t.Fatalf("tunnel took %v", elapsed)
+				}
+			})
+		})
+	}
+}
+
+func TestHostResolver(t *testing.T) {
+	v4, v6 := netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("2001:db8::1")
+	notFound := &net.DNSError{Err: "no such host", IsNotFound: true}
+	timeout := &net.DNSError{Err: "i/o timeout", IsTimeout: true, IsTemporary: true}
+
+	// reply answers after delay, or never if delay is negative.
+	reply := func(ctx context.Context, delay time.Duration, addr netip.Addr, err error) ([]netip.Addr, error) {
+		if delay < 0 {
+			<-ctx.Done()
+			return nil, timeout
+		}
+		time.Sleep(delay)
+		if err != nil {
+			return nil, err
+		}
+		return []netip.Addr{addr}, nil
+	}
+	type answer struct {
+		delay time.Duration
+		err   error
+	}
+	cases := []struct {
+		name         string
+		hasV4, hasV6 bool
+		a, aaaa      answer
+		want         []netip.Addr
+		wantErr      error
+	}{
+		{"both families", true, true, answer{}, answer{}, []netip.Addr{v6, v4}, nil},
+		{"no IPv6 route skips AAAA", true, false, answer{}, answer{}, []netip.Addr{v4}, nil},
+		{"AAAA missing on a dual-stack host", true, true, answer{}, answer{delay: -1}, []netip.Addr{v4}, errPartialAnswer},
+		{"late AAAA is worth waiting for without an IPv4 route", false, true, answer{}, answer{delay: 4 * dnsResolutionDelay}, []netip.Addr{v6, v4}, nil},
+		{"late A is worth waiting for", true, true, answer{delay: 4 * dnsResolutionDelay}, answer{}, []netip.Addr{v6, v4}, nil},
+		{"IPv4-only name", true, true, answer{}, answer{err: notFound}, []netip.Addr{v4}, nil},
+		{"IPv6-only name", true, true, answer{err: notFound}, answer{delay: 4 * dnsResolutionDelay}, []netip.Addr{v6}, nil},
+		{"unknown name", true, true, answer{err: notFound}, answer{err: notFound}, nil, notFound},
+		{"one timeout is not proof that the name is unknown", true, true, answer{err: notFound}, answer{err: timeout}, nil, timeout},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			lookup := func(ctx context.Context, network, _ string) ([]netip.Addr, error) {
+				if network == "ip6" {
+					return reply(ctx, tc.aaaa.delay, v6, tc.aaaa.err)
+				}
+				return reply(ctx, tc.a.delay, v4, tc.a.err)
+			}
+			h := &hostResolver{
+				primary: lookup, backup: lookup, retryDelay: time.Second,
+				routes: func() (bool, bool) { return tc.hasV4, tc.hasV6 },
+			}
+			got, err := h.lookup(context.Background(), "host.example.test")
+			if !slices.Equal(got, tc.want) || err != tc.wantErr {
+				t.Fatalf("got (%v, %v), want (%v, %v)", got, err, tc.want, tc.wantErr)
+			}
+		})
+	}
+
+	t.Run("incomplete answer is usable but refreshed soon", func(t *testing.T) {
+		c := newDNSCache(func(context.Context, string) ([]netip.Addr, error) {
+			return []netip.Addr{v4}, errPartialAnswer
+		})
+		addrs, _, err := c.lookup(context.Background(), "host.example.test", time.Second)
+		if err != nil || !slices.Equal(addrs, []netip.Addr{v4}) {
+			t.Fatalf("got (%v, %v)", addrs, err)
+		}
+		if ttl := time.Until(c.entries["host.example.test"].freshAt); ttl > dnsPartialTTL {
+			t.Fatalf("incomplete answer stays fresh for %v", ttl)
+		}
+	})
+}
+
+func TestBrokenIPv6IsNotTriedFirstAgain(t *testing.T) {
+	port := startEchoUpstream(t)
+	forEachProtocol(t, func(t *testing.T, proto string) {
+		ps, srv := startTestProxy(t, true)
+		var v6Dials atomic.Int32
+		ps.dialer.SetMultipathTCP(false)
+		ps.dialer.ControlContext = func(ctx context.Context, _, address string, _ syscall.RawConn) error {
+			if !strings.HasPrefix(address, "[") {
+				return nil
+			}
+			v6Dials.Add(1)
+			<-ctx.Done() // routed, but nothing ever answers
+			return ctx.Err()
+		}
+		ps.dns = newDNSCache(func(context.Context, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("2001:db8::1"), netip.MustParseAddr("127.0.0.1")}, nil
+		})
+		connect := func(host string, wantV6Dials int32) {
+			t.Helper()
+			v6Dials.Store(0)
+			expectEcho(t, openTestTunnel(t, srv, proto, host+":"+port), "ping")
+			if got := v6Dials.Load(); got != wantV6Dials {
+				t.Fatalf("%s: %d IPv6 dials, want %d", host, got, wantV6Dials)
+			}
+		}
+
+		connect("host0.example.test", 1)
+		if _, err := ps.dns.refresh(context.Background(), "host0.example.test", time.Second); err != nil {
+			t.Fatal(err)
+		}
+		connect("host0.example.test", 0) // the refresh kept the working address in front
+		for i := 1; i < v6LossLimit; i++ {
+			connect(fmt.Sprintf("host%d.example.test", i), 1)
+		}
+		connect("new.example.test", 0) // by now IPv6 is known to be broken for every name
+	})
+}
+
+func TestIPv6PreferenceRecovers(t *testing.T) {
+	v4a, v4b := netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2")
+	v6 := netip.MustParseAddr("2001:db8::1")
+	const host = "host.example.test"
+	answer := []netip.Addr{v6, v4a, v4b}
+	c := newDNSCache(func(context.Context, string) ([]netip.Addr, error) { return answer, nil })
+	resolve := func(want ...netip.Addr) {
+		t.Helper()
+		got, err := c.refresh(context.Background(), host, time.Second)
+		if err != nil || !slices.Equal(got, want) {
+			t.Fatalf("got (%v, %v), want %v", got, err, want)
+		}
+	}
+
+	resolve(v6, v4a, v4b)
+	c.promote(host, v4b)
+	resolve(v4b, v6, v4a)
+	answer = []netip.Addr{v6, v4a} // the preferred address is gone, its family stays first
+	resolve(v4a, v6)
+	c.mu.Lock()
+	e := c.entries[host]
+	e.preferredUntil = time.Now().Add(-time.Second)
+	c.entries[host] = e
+	c.mu.Unlock()
+	resolve(v6, v4a)
+
+	for range v6LossLimit - 1 {
+		c.recordRace(v6, v4a)
+	}
+	c.recordRace(v6, v6) // a win in between: IPv6 works, the names were at fault
+	c.recordRace(v6, v4a)
+	resolve(v6, v4a)
+	for range v6LossLimit {
+		c.recordRace(v6, v4a)
+	}
+	resolve(v4a, v6)
+	c.recordRace(v4a, v4a) // says nothing about IPv6
+	resolve(v4a, v6)
+	c.recordRace(v4a, v6)
+	resolve(v6, v4a)
+}
+
+func TestTunnelIdleTimeout(t *testing.T) {
+	t.Run("default", func(t *testing.T) {
+		t.Setenv("PROXY_DOMAINS", "proxy.test.local")
+		t.Setenv("ALLOW_NO_AUTH", "true")
+		t.Setenv("TUNNEL_IDLE_TIMEOUT", "")
+		cfg, err := loadConfig()
+		if err != nil || cfg.TunnelIdleTimeout != time.Hour {
+			t.Fatalf("got (%v, %v), want 1h", cfg.TunnelIdleTimeout, err)
+		}
+	})
+
+	port := startEchoUpstream(t)
+	forEachProtocol(t, func(t *testing.T, proto string) {
+		const idle = 400 * time.Millisecond
+		ps, srv := startTestProxy(t, true, withConfig(func(c *config) { c.TunnelIdleTimeout = idle }))
+		tun := openTestTunnel(t, srv, proto, "127.0.0.1:"+port)
+		for range 8 { // twice the timeout, with pauses that stay below it
+			expectEcho(t, tun, "keep-alive")
+			time.Sleep(idle / 4)
+		}
+		start := time.Now()
+		_, _ = io.Copy(io.Discard, tun)
+		if silent := time.Since(start); silent > 10*idle {
+			t.Fatalf("silent tunnel stayed open for %v", silent)
+		}
+		for deadline := time.Now().Add(2 * time.Second); len(ps.tunnelSem) > 0; time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("tunnel slot was not released")
+			}
+		}
+	})
+}
+
+// scriptedReader returns the given sizes one Read at a time and records the buffers.
+type scriptedReader struct {
+	sizes   []int
+	buffers []int
+}
+
+func (r *scriptedReader) Read(p []byte) (int, error) {
+	r.buffers = append(r.buffers, len(p))
+	if len(r.sizes) == 0 {
+		return 0, io.EOF
+	}
+	n := r.sizes[0]
+	r.sizes = r.sizes[1:]
+	return n, nil
+}
+
+func TestCopyStreamBufferFollowsTraffic(t *testing.T) {
+	const small, medium, large = 4 << 10, 16 << 10, 64 << 10
+	r := &scriptedReader{sizes: []int{100, small, medium, large, 30000, 5000, 100, small, small - 1}}
+	n, err := copyStream(io.Discard, r, nil)
+	if want := int64(100 + small + medium + large + 30000 + 5000 + 100 + small + small - 1); n != want || err != nil {
+		t.Fatalf("copied (%d, %v), want %d", n, err, want)
+	}
+	want := []int{small, small, medium, large, large, medium, medium, small, medium, small}
+	if !slices.Equal(r.buffers, want) {
+		t.Fatalf("buffer sizes %v, want %v", r.buffers, want)
+	}
+}
+
+func TestTunnelTransfersIntactInBothDirections(t *testing.T) {
+	const size = 6 << 20
+	payload := func(seed uint64) []byte {
+		b := make([]byte, size)
+		_, _ = mathrand.NewChaCha8([32]byte{byte(seed)}).Read(b)
+		return b
+	}
+	up, down := payload(1), payload(2)
+	// send writes b in uneven pieces so that every buffer size is used.
+	send := func(w io.Writer, b []byte, seed uint64) error {
+		rnd := mathrand.New(mathrand.NewPCG(seed, seed))
+		for len(b) > 0 {
+			n := min(len(b), 1+rnd.IntN(1<<(6+rnd.IntN(12))))
+			if _, err := w.Write(b[:n]); err != nil {
+				return err
+			}
+			b = b[n:]
+		}
+		return nil
+	}
+
+	forEachProtocol(t, func(t *testing.T, proto string) {
+		gotUp := make(chan []byte, 1)
+		ln := startTCPListener(t, func(c net.Conn) {
+			sent := make(chan struct{})
+			go func() { defer close(sent); _ = send(c, down, 3) }()
+			b, _ := io.ReadAll(c)
+			<-sent
+			gotUp <- b
+		})
+		_, srv := startTestProxy(t, true)
+		tun := openTestTunnel(t, srv, proto, ln.Addr().String())
+		sendErr := make(chan error, 1)
+		go func() {
+			err := send(tun, up, 4)
+			_ = tun.closeWrite()
+			sendErr <- err
+		}()
+		gotDown, err := io.ReadAll(tun)
+		if err != nil || !bytes.Equal(gotDown, down) {
+			t.Fatalf("download differs: %d of %d bytes, err=%v", len(gotDown), size, err)
+		}
+		if err := <-sendErr; err != nil {
+			t.Fatalf("upload: %v", err)
+		}
+		if got := <-gotUp; !bytes.Equal(got, up) {
+			t.Fatalf("upload differs: %d of %d bytes", len(got), size)
+		}
+	})
+}
+
+// HTTP/2 cannot do this: net/http only ends the response by ending the whole stream,
+// see TestConnectHTTP2DownlinkEOFReturnsImmediately.
+func TestHTTP1UploadContinuesAfterUpstreamHalfClose(t *testing.T) {
+	const drain = 300 * time.Millisecond
+	open := func(t *testing.T) (*testTunnel, <-chan string) {
+		received := make(chan string, 1)
+		ln := startTCPListener(t, func(c net.Conn) {
+			_, _ = io.WriteString(c, "bye")
+			_ = c.(*net.TCPConn).CloseWrite()
+			b, _ := io.ReadAll(c)
+			received <- string(b)
+		})
+		ps, srv := startTestProxy(t, true)
+		ps.drainTimeout = drain
+		tun := openTestTunnel(t, srv, "HTTP/1.1", ln.Addr().String())
+		if b, err := io.ReadAll(tun); err != nil || string(b) != "bye" {
+			t.Fatalf("download: got (%q, %v)", b, err)
+		}
+		return tun, received
+	}
+
+	t.Run("steady upload outlives the timeout", func(t *testing.T) {
+		t.Parallel()
+		tun, received := open(t)
+		for range 10 {
+			time.Sleep(drain / 3)
+			if _, err := io.WriteString(tun, "0123456789"); err != nil {
+				t.Fatalf("upload cut off: %v", err)
+			}
+		}
+		_ = tun.closeWrite()
+		if got, want := <-received, strings.Repeat("0123456789", 10); got != want {
+			t.Fatalf("upstream received %d bytes, want %d", len(got), len(want))
+		}
+	})
+
+	t.Run("silent client is cut off", func(t *testing.T) {
+		t.Parallel()
+		_, received := open(t)
+		select {
+		case <-received:
+		case <-time.After(10 * drain):
+			t.Fatal("upstream connection was not closed")
+		}
+	})
+
+	t.Run("time spent writing to a slow upstream does not count", func(t *testing.T) {
+		t.Parallel()
+		client, server := net.Pipe()
+		defer client.Close()
+		defer server.Close()
+		d := &drainReader{Reader: server, conn: server, timeout: drain}
+		d.startDrain()
+		time.Sleep(2 * drain)
+		go func() { _, _ = client.Write([]byte("late")) }()
+		buf := make([]byte, 8)
+		if n, err := d.Read(buf); err != nil || string(buf[:n]) != "late" {
+			t.Fatalf("got (%q, %v)", buf[:n], err)
+		}
+	})
 }
