@@ -306,7 +306,8 @@ func TestHTTPForwardingAndSecurity(t *testing.T) {
 		}
 		defer holdResp.Body.Close()
 
-		for _, badTarget := range []string{"proxy.test.local:443", "PROXY.TEST.LOCAL.:443", "example.com:99999"} {
+		_, ownPort, _ := net.SplitHostPort(fullProxy.Listener.Addr().String())
+		for _, badTarget := range []string{"proxy.test.local:" + ownPort, "PROXY.TEST.LOCAL.:" + ownPort, "example.com:99999"} {
 			req, _ := http.NewRequest(http.MethodConnect, fullProxy.URL, http.NoBody)
 			req.Host = badTarget
 			req.Header.Set("Proxy-Authorization", basicAuthHeader("alice", "s3cr#tPass"))
@@ -1223,10 +1224,11 @@ func TestHTTP1PlainProxyAndSchemeValidation(t *testing.T) {
 	defer rawConn.Close()
 	br := bufio.NewReader(rawConn)
 
+	_, ownPort, _ := net.SplitHostPort(proxySrv.Listener.Addr().String())
 	for _, targetURL := range []string{
 		"ftp://example.com/file",
 		"https://example.com/no-mitm",
-		"http://proxy.test.local/loop",
+		"http://proxy.test.local:" + ownPort + "/loop",
 		"http://:80/empty-host",
 		"http://user:pass@example.com/userinfo",
 		"http://example.com:99999/bad-port",
@@ -2117,41 +2119,118 @@ func TestAntiProbingAndBrowserPreflightCompatibility(t *testing.T) {
 	})
 }
 
-func TestSelfPublicIPAndDNSRebindingBlocked(t *testing.T) {
-	ps, proxySrv := startTestProxy(t, false)
-	fakePublicSelfIP := netip.MustParseAddr("1.1.1.2")
-	ps.selfIPs = append(ps.selfIPs, fakePublicSelfIP) // read by ps.dialControl at dial time
-	ps.dns = newDNSCache(func(ctx context.Context, host string) ([]netip.Addr, error) {
-		return []netip.Addr{fakePublicSelfIP}, nil
+// With ALLOW_PRIVATE_IPS only the listener's exact address:port counts as this
+// server, so an HTTP/2 visit to https://<our IP>/ is recognized by its default port.
+func TestWrongPasswordOnPortlessOwnIPStaysHidden(t *testing.T) {
+	ps, _ := startTestProxy(t, true)
+	req := httptest.NewRequest(http.MethodGet, "/", http.NoBody)
+	req.Proto, req.ProtoMajor, req.ProtoMinor = "HTTP/2.0", 2, 0
+	req.Host = "1.1.1.2"
+	req.Header.Set("Proxy-Authorization", basicAuthHeader("alice", "wrong-pass"))
+	req = req.WithContext(context.WithValue(req.Context(), http.LocalAddrContextKey,
+		net.Addr(&net.TCPAddr{IP: net.IPv4(1, 1, 1, 2), Port: 443})))
+	rec := httptest.NewRecorder()
+	ps.handle(rec, req)
+	if rec.Code != http.StatusNotFound || rec.Header().Get("Proxy-Authenticate") != "" {
+		t.Fatalf("got status %d, Proxy-Authenticate %q; want a plain 404", rec.Code, rec.Header().Get("Proxy-Authenticate"))
+	}
+}
+
+// Services on the proxy's own server, such as SSH, are ordinary targets for users
+// with valid credentials. Everyone else still gets the camouflage 404.
+func TestOwnServerIsReachableThroughProxy(t *testing.T) {
+	const good, bad = "s3cr#tPass", "wrong-pass"
+
+	forEachProtocol(t, func(t *testing.T, proto string) {
+		ps, srv := startTestProxy(t, false)
+		_, ownPort, _ := net.SplitHostPort(srv.Listener.Addr().String())
+		ownIP := netip.MustParseAddr("1.1.1.2")
+		ps.selfIPs = append(ps.selfIPs, ownIP)
+		ps.dns = newDNSCache(func(context.Context, string) ([]netip.Addr, error) {
+			return []netip.Addr{ownIP}, nil
+		})
+		// Stop each dial once the real address check has let it through, so that
+		// nothing leaves this machine.
+		dialed := make(chan string, 8)
+		ps.dialer.ControlContext = func(_ context.Context, network, address string, c syscall.RawConn) error {
+			if err := ps.dialControl(network, address, c); err != nil {
+				return err
+			}
+			dialed <- address
+			return errors.New("stopped by test")
+		}
+
+		tr := &http.Transport{
+			TLSClientConfig:   &tls.Config{InsecureSkipVerify: true},
+			ForceAttemptHTTP2: proto == "HTTP/2",
+		}
+		defer tr.CloseIdleConnections()
+
+		for _, tc := range []struct {
+			method, target, pass string
+			status               int
+			dialed               string
+		}{
+			{http.MethodConnect, "1.1.1.2:22", good, http.StatusBadGateway, "1.1.1.2:22"},
+			{http.MethodConnect, "1.1.1.2:443", good, http.StatusBadGateway, "1.1.1.2:443"},
+			{http.MethodConnect, "proxy.test.local:22", good, http.StatusBadGateway, "1.1.1.2:22"},
+			{http.MethodConnect, "other-name.example:22", good, http.StatusBadGateway, "1.1.1.2:22"},
+			{http.MethodGet, "1.1.1.2:8080", good, http.StatusBadGateway, "1.1.1.2:8080"},
+			{http.MethodGet, "proxy.test.local", good, http.StatusBadGateway, "1.1.1.2:80"},
+
+			// The proxy's own listener is still a loop.
+			{http.MethodConnect, "1.1.1.2:" + ownPort, good, http.StatusBadRequest, ""},
+			{http.MethodConnect, "proxy.test.local:" + ownPort, good, http.StatusBadRequest, ""},
+			{http.MethodGet, "proxy.test.local:" + ownPort, good, http.StatusBadRequest, ""},
+
+			// Loopback and private addresses stay blocked.
+			{http.MethodConnect, "127.0.0.1:22", good, http.StatusBadGateway, ""},
+			{http.MethodConnect, "10.0.0.5:22", good, http.StatusBadGateway, ""},
+
+			{http.MethodConnect, "1.1.1.2:22", "", http.StatusNotFound, ""},
+			{http.MethodConnect, "proxy.test.local:22", "", http.StatusNotFound, ""},
+			{http.MethodGet, "1.1.1.2", "", http.StatusNotFound, ""},
+			{http.MethodGet, "proxy.test.local", "", http.StatusNotFound, ""},
+			{http.MethodConnect, "1.1.1.2:22", bad, http.StatusNotFound, ""},
+			{http.MethodGet, "proxy.test.local", bad, http.StatusNotFound, ""},
+		} {
+			name := fmt.Sprintf("%s %s (password %q)", tc.method, tc.target, tc.pass)
+			req, _ := http.NewRequest(tc.method, srv.URL, http.NoBody)
+			req.Host = tc.target
+			if proto == "HTTP/1.1" && tc.method == http.MethodGet {
+				req.URL.Opaque = "http://" + tc.target + "/" // absolute-form
+			}
+			if tc.pass != "" {
+				req.Header.Set("Proxy-Authorization", basicAuthHeader("alice", tc.pass))
+			}
+			resp, err := tr.RoundTrip(req)
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			if resp.Proto != proto && resp.Proto != proto+".0" {
+				t.Fatalf("%s: sent over %s, want %s", name, resp.Proto, proto)
+			}
+			if resp.StatusCode != tc.status {
+				t.Errorf("%s: status %d, want %d", name, resp.StatusCode, tc.status)
+			}
+			if tc.status == http.StatusNotFound && resp.Header.Get("Proxy-Authenticate") != "" {
+				t.Errorf("%s: the 404 reveals the proxy", name)
+			}
+			got := ""
+			select {
+			case got = <-dialed:
+			default:
+			}
+			if got != tc.dialed {
+				t.Errorf("%s: dialed %q, want %q", name, got, tc.dialed)
+			}
+			for len(dialed) > 0 {
+				<-dialed
+			}
+		}
 	})
-
-	client := proxySrv.Client()
-
-	// 1. Direct literal CONNECT to proxy's own public IP returns 400 loop detected when authenticated.
-	loopReq, _ := http.NewRequest(http.MethodConnect, proxySrv.URL, http.NoBody)
-	loopReq.Host = "1.1.1.2:22"
-	loopReq.Header.Set("Proxy-Authorization", basicAuthHeader("alice", "s3cr#tPass"))
-	loopResp, err := client.Do(loopReq)
-	if err != nil {
-		t.Fatalf("CONNECT self public IP failed: %v", err)
-	}
-	loopResp.Body.Close()
-	if loopResp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("expected 400 for CONNECT to proxy's own public IP, got %d", loopResp.StatusCode)
-	}
-
-	// 2. DNS rebinding domain resolving to proxy's own public IP is blocked at dial time (502).
-	rebindReq, _ := http.NewRequest(http.MethodConnect, proxySrv.URL, http.NoBody)
-	rebindReq.Host = "rebind.attacker.example:22"
-	rebindReq.Header.Set("Proxy-Authorization", basicAuthHeader("alice", "s3cr#tPass"))
-	rebindResp, err := client.Do(rebindReq)
-	if err != nil {
-		t.Fatalf("CONNECT DNS rebind failed: %v", err)
-	}
-	rebindResp.Body.Close()
-	if rebindResp.StatusCode != http.StatusBadGateway {
-		t.Fatalf("expected 502 for DNS rebind to proxy's own public IP, got %d", rebindResp.StatusCode)
-	}
 }
 
 func TestHappyEyeballsCachePromotionAndSingleIPTimeoutFailover(t *testing.T) {

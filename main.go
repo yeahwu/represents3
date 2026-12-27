@@ -985,9 +985,9 @@ func appendSelfIP(dst []netip.Addr, raw net.IP) []netip.Addr {
 	return dst
 }
 
-// resolveDomainSelfIPs adds the public addresses PROXY_DOMAINS resolve to, so
-// tunnels back to this proxy via its public IP are refused. It must run before
-// the server starts serving: selfIPs is read without locking.
+// resolveDomainSelfIPs adds the public addresses PROXY_DOMAINS resolve to, so the
+// proxy also recognizes itself behind NAT, where no interface has that address. It
+// must run before the server starts serving: selfIPs is read without locking.
 func (p *proxyServer) resolveDomainSelfIPs(timeout time.Duration) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -1138,12 +1138,10 @@ func (e blockedIPError) Error() string {
 	return "blocked private/reserved target ip: " + e.ip.String()
 }
 
+// isBlockedIP does not cover our own public addresses: users may reach other
+// services on this server, such as SSH, through the proxy.
 func (p *proxyServer) isBlockedIP(ip netip.Addr) bool {
-	if p.allowPrivateIPs {
-		return false
-	}
-	ip = ip.Unmap()
-	return isBlockedTargetIP(ip) || slices.Contains(p.selfIPs, ip)
+	return !p.allowPrivateIPs && isBlockedTargetIP(ip)
 }
 
 func (p *proxyServer) dialControl(_, address string, _ syscall.RawConn) error {
@@ -1448,19 +1446,15 @@ func requireProxyAuth(w http.ResponseWriter) {
 }
 
 func (p *proxyServer) isProxyRequest(r *http.Request, hasAuthHdr bool) bool {
-	isConnect := r.Method == http.MethodConnect
-	isAbs := r.URL.IsAbs()
-	// HTTP/2 has no absolute-form requests: any foreign authority is a proxy request.
-	if !isConnect && !isAbs {
-		if r.ProtoMajor < 2 || stripHost(r.Host) == "" || p.isSelfTarget(r, r.Host) {
-			return false
-		}
+	// HTTP/2 has no absolute-form requests, there the authority names the target.
+	if r.Method != http.MethodConnect && !r.URL.IsAbs() && (r.ProtoMajor < 2 || stripHost(r.Host) == "") {
+		return false
 	}
 	if hasAuthHdr {
 		return true
 	}
 	// Without credentials, only well-formed external targets count as proxy requests;
-	// loops, internal targets and malformed probes see a 404.
+	// this server, internal targets and malformed probes see a 404.
 	return p.validProxyTarget(r, true)
 }
 
@@ -1477,7 +1471,9 @@ func (p *proxyServer) validProxyTarget(r *http.Request, checkSSRF bool) bool {
 	default:
 		_, target, err = parseHTTPProxyTarget(r)
 	}
-	if err != nil || p.isSelfTarget(r, target) {
+	// r.Host as well: an HTTP/2 visit to https://this-server/ has no port, which
+	// makes target port 80.
+	if err != nil || p.isSelfTarget(r, target) || p.isSelfTarget(r, r.Host) {
 		return false
 	}
 	if !checkSSRF || p.allowPrivateIPs {
@@ -1557,7 +1553,7 @@ func (p *proxyServer) handleConnect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid target host", http.StatusBadRequest)
 		return
 	}
-	if p.isSelfTarget(r, target) {
+	if p.isLoopTarget(r, target) {
 		http.Error(w, "proxy loop detected", http.StatusBadRequest)
 		return
 	}
@@ -1758,7 +1754,7 @@ func (p *proxyServer) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if p.isSelfTarget(r, normalizedTarget) {
+	if p.isLoopTarget(r, normalizedTarget) {
 		http.Error(w, "proxy loop detected", http.StatusBadRequest)
 		return
 	}
@@ -2168,6 +2164,20 @@ func localConnAddrPort(r *http.Request) (netip.AddrPort, bool) {
 	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), ap.IsValid()
 }
 
+// isLoopTarget reports whether target is the proxy's own listener. Other ports on
+// this server are ordinary targets.
+func (p *proxyServer) isLoopTarget(r *http.Request, target string) bool {
+	la, ok := localConnAddrPort(r)
+	if !ok || !p.isSelfTarget(r, target) {
+		return false
+	}
+	_, portStr, _ := net.SplitHostPort(target)
+	port, _ := strconv.ParseUint(portStr, 10, 16)
+	return uint16(port) == la.Port()
+}
+
+// isSelfTarget reports whether hostport names this server. Without valid credentials
+// such requests get a 404, so that probes do not find the proxy.
 func (p *proxyServer) isSelfTarget(r *http.Request, hostport string) bool {
 	host, portStr, hasPort, err := parseHostPort(hostport, "443")
 	if err != nil {
@@ -2179,8 +2189,8 @@ func (p *proxyServer) isSelfTarget(r *http.Request, hostport string) bool {
 		return slices.ContainsFunc(p.selfHosts, func(d string) bool { return strings.EqualFold(host, d) })
 	}
 	ip = ip.Unmap()
-	// Without ALLOW_PRIVATE_IPS any port on our own non-loopback address is a
-	// loop; otherwise (or on loopback) only the listener's exact address:port is.
+	// Without ALLOW_PRIVATE_IPS any port on our own non-loopback address counts;
+	// otherwise (or on loopback) only the listener's exact address:port does.
 	anyPort := !p.allowPrivateIPs && !ip.IsLoopback()
 	if anyPort && slices.Contains(p.selfIPs, ip) {
 		return true
