@@ -2522,7 +2522,8 @@ func loadConfig() (config, error) {
 	if err != nil {
 		return config{}, err
 	}
-	return cfg, cfg.validate()
+	err = cfg.validate() // also normalizes cfg.Domains, so it must run before cfg is copied
+	return cfg, err
 }
 
 func (c *config) validate() error {
