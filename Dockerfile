@@ -1,8 +1,9 @@
 FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS builder
 
-ARG TARGETOS=linux
-ARG TARGETARCH=amd64
-ARG TARGETVARIANT=""
+# Filled in by BuildKit; a default here would override the requested platform.
+ARG TARGETOS
+ARG TARGETARCH
+ARG TARGETVARIANT
 ARG VERSION=dev
 ARG COMMIT=none
 ARG BUILD_TIME=unknown

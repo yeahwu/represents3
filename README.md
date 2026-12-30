@@ -40,7 +40,7 @@ cp .env.example .env
 | `LISTEN_HTTP` | `:80` | ACME HTTP-01 listen address (`off` to disable and rely on TLS-ALPN-01) |
 | `LISTEN_HTTPS` | `:443` | HTTPS forward proxy listen address |
 | `UPSTREAM_DIAL_TIMEOUT` | `10s` | Upstream TCP dial timeout |
-| `TUNNEL_IDLE_TIMEOUT` | `1h` | Bidirectional tunnel idle timeout (`0` to disable) |
+| `TUNNEL_IDLE_TIMEOUT` | `1h` | Bidirectional tunnel idle timeout (`0` to disable); an HTTP/1.1 tunnel whose client has finished sending is closed after 2 minutes of silence regardless |
 | `MAX_CONCURRENT_TUNNELS` | `4096` | Maximum concurrent active proxy tunnels and HTTP streams |
 | `LOG_LEVEL` | `info` | Log level (`debug` \| `info` \| `warn` \| `error`); routine TLS handshake failures from scanners are logged at `debug` |
 | `LOG_FORMAT` | `text` | Log format (`text` \| `json`) |

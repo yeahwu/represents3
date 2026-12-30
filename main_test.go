@@ -546,6 +546,7 @@ func TestNormalizeConnectTarget(t *testing.T) {
 		"example.com":        "example.com:443",
 		"example.com:8443":   "example.com:8443",
 		"example.com:00443":  "example.com:443",
+		"example.com.:443":   "example.com.:443",
 		"[2001:db8::1]":      "[2001:db8::1]:443",
 		"[2001:db8::1]:8443": "[2001:db8::1]:8443",
 		"2001:db8::1":        "[2001:db8::1]:443",
@@ -561,6 +562,8 @@ func TestNormalizeConnectTarget(t *testing.T) {
 		".",
 		"...",
 		"...:443",
+		"example.com..",
+		"example.com..:443",
 		":443",
 		"bad:host:port",
 		"example.com:0",
@@ -3542,4 +3545,132 @@ func TestHTTP1UploadContinuesAfterUpstreamHalfClose(t *testing.T) {
 			t.Fatalf("got (%q, %v)", buf[:n], err)
 		}
 	})
+}
+
+func TestHTTP1HalfClosedTunnelIsReclaimed(t *testing.T) {
+	const halfClose = 400 * time.Millisecond
+
+	// open connects to an upstream that runs after once the client has stopped sending.
+	open := func(t *testing.T, kind string, idle time.Duration, after func(net.Conn)) (*proxyServer, *tls.Conn, *bufio.Reader) {
+		t.Helper()
+		ln := startTCPListener(t, func(c net.Conn) {
+			br := bufio.NewReader(c)
+			if kind == "upgrade" {
+				if _, err := http.ReadRequest(br); err != nil {
+					return
+				}
+				_, _ = io.WriteString(c, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+			}
+			_, _ = io.Copy(io.Discard, br)
+			after(c)
+		})
+		ps, srv := startTestProxy(t, true, withConfig(func(c *config) { c.TunnelIdleTimeout = idle }))
+		ps.halfCloseIdle = halfClose
+
+		conn, err := tls.Dial("tcp", srv.Listener.Addr().String(), &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"http/1.1"}})
+		if err != nil {
+			t.Fatalf("dial proxy: %v", err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		method, target, extra, want := http.MethodConnect, ln.Addr().String(), "", http.StatusOK
+		if kind == "upgrade" {
+			method, target, want = http.MethodGet, "http://"+target+"/ws", http.StatusSwitchingProtocols
+			extra = "Connection: Upgrade\r\nUpgrade: websocket\r\n"
+		}
+		_, _ = fmt.Fprintf(conn, "%s %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: %s\r\n%s\r\n",
+			method, target, ln.Addr(), basicAuthHeader("alice", "s3cr#tPass"), extra)
+		br := bufio.NewReader(conn)
+		resp, err := http.ReadResponse(br, &http.Request{Method: method})
+		if err != nil || resp.StatusCode != want {
+			t.Fatalf("open %s: resp=%v err=%v", kind, resp, err)
+		}
+		return ps, conn, br
+	}
+
+	for _, kind := range []string{"CONNECT", "upgrade"} {
+		for _, idle := range []time.Duration{time.Hour, 0} {
+			t.Run(fmt.Sprintf("%s/client gone/idle=%v", kind, idle), func(t *testing.T) {
+				t.Parallel()
+				hold := make(chan struct{})
+				t.Cleanup(func() { close(hold) })
+				ps, conn, _ := open(t, kind, idle, func(net.Conn) { <-hold })
+				_ = conn.Close()
+				for deadline := time.Now().Add(10 * halfClose); len(ps.tunnelSem) > 0; time.Sleep(5 * time.Millisecond) {
+					if time.Now().After(deadline) {
+						t.Fatal("tunnel slot was not released")
+					}
+				}
+			})
+		}
+
+		t.Run(kind+"/active download outlives the timeout", func(t *testing.T) {
+			t.Parallel()
+			_, conn, br := open(t, kind, time.Hour, func(c net.Conn) {
+				for range 10 {
+					time.Sleep(halfClose / 4)
+					_, _ = io.WriteString(c, "0123456789")
+				}
+			})
+			_ = conn.CloseWrite()
+			got, err := io.ReadAll(br)
+			if want := strings.Repeat("0123456789", 10); err != nil || string(got) != want {
+				t.Fatalf("download cut off: got %d bytes, err %v", len(got), err)
+			}
+		})
+	}
+}
+
+func TestDNSCacheKeepsTrailingDotNamesApart(t *testing.T) {
+	want := netip.MustParseAddr("93.184.216.34")
+	c := newDNSCache(func(_ context.Context, host string) ([]netip.Addr, error) {
+		if strings.EqualFold(host, "db") {
+			return []netip.Addr{want}, nil
+		}
+		return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+	})
+	for _, bad := range []string{"db.", "db.."} {
+		if _, _, err := c.lookup(context.Background(), bad, time.Second); !isDNSNotFound(err) {
+			t.Fatalf("lookup %q: got %v, want not found", bad, err)
+		}
+	}
+	for i, host := range []string{"db", "DB"} {
+		addrs, cached, err := c.lookup(context.Background(), host, time.Second)
+		if err != nil || !slices.Equal(addrs, []netip.Addr{want}) {
+			t.Fatalf("lookup %q after failed lookups of similar names: got (%v, %v)", host, addrs, err)
+		}
+		if cached != (i > 0) {
+			t.Fatalf("lookup %q: cached = %v", host, cached)
+		}
+	}
+}
+
+// BuildKit ignores the requested platform if the Dockerfile gives these arguments a
+// default, which puts a binary for the wrong architecture into the image.
+func TestDockerfilePlatformArgsHaveNoDefault(t *testing.T) {
+	data, err := os.ReadFile("Dockerfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	declared := make(map[string]bool)
+	for line := range strings.Lines(string(data)) {
+		fields := strings.Fields(line)
+		if len(fields) < 2 || !strings.EqualFold(fields[0], "ARG") {
+			continue
+		}
+		for _, arg := range fields[1:] {
+			name, _, hasDefault := strings.Cut(arg, "=")
+			if !strings.HasPrefix(name, "TARGET") {
+				continue
+			}
+			declared[name] = true
+			if hasDefault {
+				t.Errorf("%s must not have a default value: %q", name, strings.TrimSpace(line))
+			}
+		}
+	}
+	for _, name := range []string{"TARGETOS", "TARGETARCH", "TARGETVARIANT"} {
+		if !declared[name] {
+			t.Errorf("Dockerfile does not declare ARG %s", name)
+		}
+	}
 }

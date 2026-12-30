@@ -41,6 +41,7 @@ const (
 	transportBufSize      = 32 * 1024
 	maxHeaderBytes        = 64 * 1024
 	halfCloseDrainTimeout = 10 * time.Second
+	halfCloseIdleTimeout  = 2 * time.Minute // silence allowed once an HTTP/1.1 client has finished sending
 	tunnelForceCloseGrace = 3 * time.Second
 	happyEyeballsDelay    = 250 * time.Millisecond
 	h2HandlerBufSize      = 4 << 10 // at least handlerChunkWriteSize of net/http's HTTP/2 server, see h2FlushWriter
@@ -188,6 +189,7 @@ type proxyServer struct {
 	authGuard       *authLimiter
 	idleTimeout     time.Duration
 	drainTimeout    time.Duration
+	halfCloseIdle   time.Duration
 	tunnelSem       chan struct{}
 	tunnelWG        sync.WaitGroup
 	closingMu       sync.Mutex
@@ -531,9 +533,9 @@ func newDNSCache(lookupFn func(ctx context.Context, host string) ([]netip.Addr, 
 	}
 }
 
-func dnsKey(host string) string {
-	return strings.ToLower(strings.TrimRight(host, "."))
-}
+// dnsKey keeps a trailing dot: "db." is absolute, while "db" may resolve through a
+// search domain, so the two can have different answers.
+func dnsKey(host string) string { return strings.ToLower(host) }
 
 // interleaveAddrs removes duplicates and alternates address families (RFC 8305).
 func interleaveAddrs(raw []netip.Addr, preferV6 bool) []netip.Addr {
@@ -1015,6 +1017,7 @@ func newProxyServer(cfg config, httpErrLog *log.Logger) *proxyServer {
 		selfIPs:         collectSelfIPs(),
 		idleTimeout:     cfg.TunnelIdleTimeout,
 		drainTimeout:    halfCloseDrainTimeout,
+		halfCloseIdle:   halfCloseIdleTimeout,
 		tunnelSem:       make(chan struct{}, cfg.MaxConcurrentTunnels),
 		forceCtx:        forceCtx,
 		forceCancel:     forceCancel,
@@ -1086,15 +1089,13 @@ func newProxyServer(cfg config, httpErrLog *log.Logger) *proxyServer {
 				if r.Context().Err() != nil {
 					return context.Canceled
 				}
-				if ps.idleTimeout > 0 {
-					// From here on idleRWC tracks activity. If the first watchdog has already
-					// fired, its abort would hit the new tunnel.
-					if !state.stopIdle() {
-						return context.Canceled
-					}
-					if rwc, ok := resp.Body.(io.ReadWriteCloser); ok {
-						resp.Body = newIdleRWC(rwc, ps.idleTimeout, state.abort)
-					}
+				// From here on idleRWC tracks activity. If the first watchdog has already
+				// fired, its abort would hit the new tunnel.
+				if ps.idleTimeout > 0 && !state.stopIdle() {
+					return context.Canceled
+				}
+				if rwc, ok := resp.Body.(io.ReadWriteCloser); ok {
+					resp.Body = newIdleRWC(rwc, ps.idleTimeout, ps.halfCloseIdle, state.abort)
 				}
 				body := resp.Body
 				// ReverseProxy does not close the upstream connection when it bails out
@@ -1702,27 +1703,33 @@ func (p *proxyServer) pipeTunnel(
 		slog.String("target", target),
 	)
 
-	var upSlot, dnSlot *activitySlot
+	act := &tunnelActivity{}
 	if p.idleTimeout > 0 {
-		act := &tunnelActivity{}
 		defer act.startWatchdog(p.idleTimeout, abort)()
-		upSlot, dnSlot = &act.up, &act.dn
 	}
 
-	var txBytes int64
+	var (
+		txBytes       int64
+		stopHalfClose func() bool // written before upDone is closed
+	)
 	upDone := make(chan struct{})
 	go func() {
 		defer close(upDone)
-		n, err := copyStream(dst, clientReader, upSlot)
+		n, err := copyStream(dst, clientReader, &act.up)
 		txBytes = n
 		if err == nil {
 			closeWrite(dst)
+			// Over HTTP/1.1 a client that is gone looks the same as one that only
+			// finished sending; HTTP/2 reports the former by cancelling the request.
+			if r.ProtoMajor < 2 {
+				stopHalfClose = act.startWatchdog(p.halfCloseIdle, abort)
+			}
 		} else {
 			_ = dst.Close()
 		}
 	}()
 
-	rxBytes, err := copyStream(clientWriter, dst, dnSlot)
+	rxBytes, err := copyStream(clientWriter, dst, &act.dn)
 	if err != nil {
 		abort()
 		<-upDone
@@ -1734,6 +1741,9 @@ func (p *proxyServer) pipeTunnel(
 			onDownlinkEOF()
 			<-upDone
 		}
+	}
+	if stopHalfClose != nil {
+		stopHalfClose()
 	}
 
 	if slog.Default().Enabled(r.Context(), slog.LevelInfo) {
@@ -1918,20 +1928,37 @@ func (u *upgradeCaptureWriter) closeConn() {
 	}
 }
 
-// idleRWC applies the idle timeout to an upgraded (101) upstream connection.
+// idleRWC applies the idle timeouts to an upgraded (101) upstream connection.
 type idleRWC struct {
-	rwc      io.ReadWriteCloser
-	act      tunnelActivity
-	stopIdle func() bool
+	rwc           io.ReadWriteCloser
+	act           tunnelActivity
+	halfCloseIdle time.Duration
+	abort         func()
+
+	mu     sync.Mutex
+	closed bool
+	stops  []func() bool // running watchdogs
 }
 
-func newIdleRWC(rwc io.ReadWriteCloser, idleTimeout time.Duration, extraAbort func()) *idleRWC {
-	c := &idleRWC{rwc: rwc}
-	c.stopIdle = c.act.startWatchdog(idleTimeout, func() {
+// newIdleRWC tracks no general idle timeout if idleTimeout is 0.
+func newIdleRWC(rwc io.ReadWriteCloser, idleTimeout, halfCloseIdle time.Duration, extraAbort func()) *idleRWC {
+	c := &idleRWC{rwc: rwc, halfCloseIdle: halfCloseIdle}
+	c.abort = func() {
 		_ = rwc.Close()
 		extraAbort()
-	})
+	}
+	if idleTimeout > 0 {
+		c.watch(idleTimeout)
+	}
 	return c
+}
+
+func (c *idleRWC) watch(timeout time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.closed {
+		c.stops = append(c.stops, c.act.startWatchdog(timeout, c.abort))
+	}
 }
 
 func (c *idleRWC) Read(p []byte) (int, error) {
@@ -1943,8 +1970,24 @@ func (c *idleRWC) Read(p []byte) (int, error) {
 }
 
 func (c *idleRWC) Write(p []byte) (int, error) { return c.act.up.writeTo(c.rwc, p) }
-func (c *idleRWC) CloseWrite() error           { closeWrite(c.rwc); return nil }
-func (c *idleRWC) Close() error                { c.stopIdle(); return c.rwc.Close() }
+
+// CloseWrite is called once the client has finished sending, or is gone.
+func (c *idleRWC) CloseWrite() error {
+	closeWrite(c.rwc)
+	c.watch(c.halfCloseIdle)
+	return nil
+}
+
+func (c *idleRWC) Close() error {
+	c.mu.Lock()
+	c.closed = true
+	for _, stop := range c.stops {
+		stop()
+	}
+	c.stops = nil
+	c.mu.Unlock()
+	return c.rwc.Close()
+}
 
 // h2FlushWriter flushes after every write that the HTTP/2 handler buffer would
 // otherwise hold back; larger writes bypass that buffer and go out directly.
@@ -2230,7 +2273,7 @@ func parseHostPort(raw, defaultPort string) (host, port string, hasPort bool, er
 		host, port = s, defaultPort
 	}
 
-	if strings.TrimRight(host, ".") == "" || strings.ContainsAny(host, "[]") {
+	if host == "." || strings.HasSuffix(host, "..") || strings.ContainsAny(host, "[]") {
 		return "", "", false, errors.New("invalid host")
 	}
 	if bracketed || strings.Contains(host, ":") {
