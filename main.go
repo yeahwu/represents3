@@ -11,6 +11,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"hash/maphash"
 	"io"
 	"log"
 	"log/slog"
@@ -41,7 +42,7 @@ const (
 	transportBufSize      = 32 * 1024
 	maxHeaderBytes        = 64 * 1024
 	halfCloseDrainTimeout = 10 * time.Second
-	halfCloseIdleTimeout  = 2 * time.Minute // silence allowed once an HTTP/1.1 client has finished sending
+	halfCloseIdleTimeout  = 2 * time.Minute // silence allowed once the client has finished sending
 	tunnelForceCloseGrace = 3 * time.Second
 	happyEyeballsDelay    = 250 * time.Millisecond
 	h2HandlerBufSize      = 4 << 10 // at least handlerChunkWriteSize of net/http's HTTP/2 server, see h2FlushWriter
@@ -198,9 +199,12 @@ type proxyServer struct {
 	forceCancel     context.CancelFunc
 }
 
-// authLimiter blocks client IPs after repeated authentication failures. active
-// counts tracked IPs so that requests skip the lookup while there are none.
+// authLimiter blocks client IPs that try too many different credentials. A device that
+// keeps sending the same outdated password is not guessing, and blocking it would lock
+// out everyone else behind its IP. active counts tracked IPs so that requests skip the
+// lookup while there are none.
 type authLimiter struct {
+	seed      maphash.Seed
 	start     time.Time
 	active    atomic.Int64
 	lastSweep atomic.Int64
@@ -214,14 +218,14 @@ type authShard struct {
 }
 
 type authAttempt struct {
-	fails        int
+	rejected     []uint64 // hashes of the different credentials seen since windowStart
 	windowStart  time.Time
 	blockedUntil time.Time
 }
 
 func newAuthLimiter() *authLimiter {
 	now := time.Now()
-	l := &authLimiter{start: now}
+	l := &authLimiter{seed: maphash.MakeSeed(), start: now}
 	for i := range l.shards {
 		l.shards[i].entries = make(map[netip.Addr]authAttempt)
 		l.shards[i].lastCleanup = now
@@ -278,7 +282,10 @@ func (l *authLimiter) sweepAll(now time.Time) {
 	}
 }
 
-func (l *authLimiter) recordFailureKey(key netip.Addr, now time.Time) bool {
+// recordFailureKey notes that credential was rejected and reports whether key is now
+// blocked because of it.
+func (l *authLimiter) recordFailureKey(key netip.Addr, credential string, now time.Time) bool {
+	id := maphash.String(l.seed, credential)
 	s := &l.shards[authShardIndex(key)]
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -288,17 +295,18 @@ func (l *authLimiter) recordFailureKey(key netip.Addr, now time.Time) bool {
 			return false
 		}
 		if now.Sub(e.windowStart) > authFailWindow {
-			e.fails, e.windowStart = 1, now
-			s.entries[key] = e
+			e.rejected, e.windowStart = nil, now
+		}
+		if slices.Contains(e.rejected, id) {
 			return false
 		}
-		if e.fails++; e.fails >= authMaxFailures {
-			e.blockedUntil, e.fails = now.Add(authBlockPenalty), 0
-			s.entries[key] = e
-			return true
+		e.rejected = append(e.rejected, id)
+		blocked := len(e.rejected) >= authMaxFailures
+		if blocked {
+			e.rejected, e.blockedUntil = nil, now.Add(authBlockPenalty)
 		}
 		s.entries[key] = e
-		return false
+		return blocked
 	}
 
 	if len(s.entries) >= authShardMaxEntries {
@@ -326,7 +334,7 @@ func (l *authLimiter) recordFailureKey(key netip.Addr, now time.Time) bool {
 			l.active.Add(-1)
 		}
 	}
-	s.entries[key] = authAttempt{fails: 1, windowStart: now}
+	s.entries[key] = authAttempt{rejected: []uint64{id}, windowStart: now}
 	l.active.Add(1)
 	return false
 }
@@ -533,9 +541,19 @@ func newDNSCache(lookupFn func(ctx context.Context, host string) ([]netip.Addr, 
 	}
 }
 
-// dnsKey keeps a trailing dot: "db." is absolute, while "db" may resolve through a
-// search domain, so the two can have different answers.
-func dnsKey(host string) string { return strings.ToLower(host) }
+// dnsKey merges only names that mean the same to DNS, which ignores the case of ASCII
+// letters alone. strings.ToLower would also turn U+0130 and U+212A into "i" and "k", so
+// that an invalid name could hide a real one. A trailing dot is kept: "db." is absolute,
+// while "db" may resolve through a search domain.
+func dnsKey(host string) string {
+	key := []byte(host)
+	for i, c := range key {
+		if 'A' <= c && c <= 'Z' {
+			key[i] = c + 'a' - 'A'
+		}
+	}
+	return string(key)
+}
 
 // interleaveAddrs removes duplicates and alternates address families (RFC 8305).
 func interleaveAddrs(raw []netip.Addr, preferV6 bool) []netip.Addr {
@@ -1418,7 +1436,7 @@ func (p *proxyServer) checkAuth(w http.ResponseWriter, r *http.Request, raw stri
 		if !keyOK {
 			key, keyOK = parseAuthKey(r.RemoteAddr)
 		}
-		if keyOK && p.authGuard.recordFailureKey(key, time.Now()) {
+		if keyOK && p.authGuard.recordFailureKey(key, raw, time.Now()) {
 			slog.LogAttrs(r.Context(), slog.LevelWarn, "client IP temporarily blocked after repeated auth failures",
 				slog.String("client", r.RemoteAddr),
 				slog.Duration("penalty", authBlockPenalty),
@@ -1719,11 +1737,10 @@ func (p *proxyServer) pipeTunnel(
 		txBytes = n
 		if err == nil {
 			closeWrite(dst)
-			// Over HTTP/1.1 a client that is gone looks the same as one that only
-			// finished sending; HTTP/2 reports the former by cancelling the request.
-			if r.ProtoMajor < 2 {
-				stopHalfClose = act.startWatchdog(p.halfCloseIdle, abort)
-			}
+			// A client that is gone can look like one that only finished sending: over
+			// HTTP/1.1 there is no difference, and over HTTP/2 it may end its stream
+			// without resetting it.
+			stopHalfClose = act.startWatchdog(p.halfCloseIdle, abort)
 		} else {
 			_ = dst.Close()
 		}
@@ -1787,7 +1804,7 @@ func (p *proxyServer) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	rc := http.NewResponseController(w)
 	var uw *upgradeCaptureWriter
 	if isUpgrade {
-		uw = &upgradeCaptureWriter{ResponseWriter: w}
+		uw = &upgradeCaptureWriter{ResponseWriter: w, drainTimeout: p.drainTimeout}
 		w = uw
 	}
 	var (
@@ -1904,11 +1921,12 @@ func (w *activityResponseWriter) Write(p []byte) (int, error) {
 	return w.slot.writeTo(w.ResponseWriter, p)
 }
 
-// upgradeCaptureWriter remembers the hijacked client connection so that abort can
-// close it.
+// upgradeCaptureWriter hands out the hijacked client connection as an upgradeConn and
+// remembers it so that abort can close it.
 type upgradeCaptureWriter struct {
 	http.ResponseWriter
-	conn atomic.Pointer[net.Conn]
+	drainTimeout time.Duration
+	conn         atomic.Pointer[upgradeConn]
 }
 
 func (u *upgradeCaptureWriter) Unwrap() http.ResponseWriter { return u.ResponseWriter }
@@ -1916,16 +1934,34 @@ func (u *upgradeCaptureWriter) isHijacked() bool            { return u.conn.Load
 
 func (u *upgradeCaptureWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	conn, brw, err := http.NewResponseController(u.ResponseWriter).Hijack()
-	if err == nil {
-		u.conn.Store(&conn)
+	if err != nil {
+		return nil, nil, err
 	}
-	return conn, brw, err
+	c := &upgradeConn{Conn: conn, upload: drainReader{Reader: conn, conn: conn, timeout: u.drainTimeout}}
+	u.conn.Store(c)
+	return c, brw, nil
 }
 
 func (u *upgradeCaptureWriter) closeConn() {
 	if c := u.conn.Load(); c != nil {
-		_ = (*c).Close()
+		_ = c.Close()
 	}
+}
+
+// upgradeConn is the client side of an upgraded (101) connection.
+type upgradeConn struct {
+	net.Conn
+	upload drainReader
+}
+
+func (c *upgradeConn) Read(p []byte) (int, error) { return c.upload.Read(p) }
+
+// CloseWrite is called once the upstream has finished sending. As in handleConnectH1,
+// the client may then finish its upload, but one that stays silent is cut off.
+func (c *upgradeConn) CloseWrite() error {
+	closeWrite(c.Conn)
+	c.upload.startDrain()
+	return nil
 }
 
 // idleRWC applies the idle timeouts to an upgraded (101) upstream connection.

@@ -40,7 +40,7 @@ cp .env.example .env
 | `LISTEN_HTTP` | `:80` | ACME HTTP-01 listen address (`off` to disable and rely on TLS-ALPN-01) |
 | `LISTEN_HTTPS` | `:443` | HTTPS forward proxy listen address |
 | `UPSTREAM_DIAL_TIMEOUT` | `10s` | Upstream TCP dial timeout |
-| `TUNNEL_IDLE_TIMEOUT` | `1h` | Bidirectional tunnel idle timeout (`0` to disable); an HTTP/1.1 tunnel whose client has finished sending is closed after 2 minutes of silence regardless |
+| `TUNNEL_IDLE_TIMEOUT` | `1h` | Bidirectional tunnel idle timeout (`0` to disable); a tunnel whose client has finished sending is closed after 2 minutes of silence regardless |
 | `MAX_CONCURRENT_TUNNELS` | `4096` | Maximum concurrent active proxy tunnels and HTTP streams |
 | `LOG_LEVEL` | `info` | Log level (`debug` \| `info` \| `warn` \| `error`); routine TLS handshake failures from scanners are logged at `debug` |
 | `LOG_FORMAT` | `text` | Log format (`text` \| `json`) |
@@ -109,6 +109,6 @@ The systemd unit runs as an unprivileged `represents3` user with `CAP_NET_BIND_S
 # HTTPS target over HTTP/2 proxy
 curl -v --proxy-http2 -x https://proxyuser:your-strong-password@proxy.yourdomain.com:443 https://example.com
 
-# HTTPS target over HTTP/1.1 proxy
-curl -v --proxy-http1.1 -x https://proxyuser:your-strong-password@proxy.yourdomain.com:443 https://example.com
+# HTTPS target over HTTP/1.1 proxy (curl's default)
+curl -v -x https://proxyuser:your-strong-password@proxy.yourdomain.com:443 https://example.com
 ```

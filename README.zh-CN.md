@@ -40,7 +40,7 @@ cp .env.example .env
 | `LISTEN_HTTP` | `:80` | ACME HTTP-01 验证的监听地址（设为 `off` 则关闭，只使用 TLS-ALPN-01） |
 | `LISTEN_HTTPS` | `:443` | HTTPS 正向代理的监听地址 |
 | `UPSTREAM_DIAL_TIMEOUT` | `10s` | 连接上游的 TCP 超时时间 |
-| `TUNNEL_IDLE_TIMEOUT` | `1h` | 隧道双向空闲超时时间（`0` 表示不限制）；HTTP/1.1 客户端结束发送后，隧道静默满 2 分钟即关闭，不受此项影响 |
+| `TUNNEL_IDLE_TIMEOUT` | `1h` | 隧道双向空闲超时时间（`0` 表示不限制）；客户端结束发送后，隧道静默满 2 分钟即关闭，不受此项影响 |
 | `MAX_CONCURRENT_TUNNELS` | `4096` | 同时活跃的代理隧道和 HTTP 流的总数上限 |
 | `LOG_LEVEL` | `info` | 日志级别（`debug` \| `info` \| `warn` \| `error`）；扫描器造成的常见 TLS 握手失败只记录在 `debug` 级别 |
 | `LOG_FORMAT` | `text` | 日志格式（`text` \| `json`） |
@@ -109,6 +109,6 @@ systemd 服务以非特权用户 `represents3` 运行，仅授予 `CAP_NET_BIND_
 # 通过 HTTP/2 代理访问 HTTPS 目标
 curl -v --proxy-http2 -x https://proxyuser:your-strong-password@proxy.yourdomain.com:443 https://example.com
 
-# 通过 HTTP/1.1 代理访问 HTTPS 目标
-curl -v --proxy-http1.1 -x https://proxyuser:your-strong-password@proxy.yourdomain.com:443 https://example.com
+# 通过 HTTP/1.1 代理访问 HTTPS 目标（curl 默认方式）
+curl -v -x https://proxyuser:your-strong-password@proxy.yourdomain.com:443 https://example.com
 ```

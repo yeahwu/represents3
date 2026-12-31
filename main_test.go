@@ -442,9 +442,12 @@ func (l *authLimiter) isBlocked(addr string, now time.Time) bool {
 	return blocked
 }
 
+var rejectedCredentials atomic.Int64
+
+// recordFailure rejects a credential that has not been used before.
 func (l *authLimiter) recordFailure(addr string, now time.Time) bool {
 	key, ok := parseAuthKey(addr)
-	return l != nil && ok && l.recordFailureKey(key, now)
+	return l != nil && ok && l.recordFailureKey(key, fmt.Sprint("guess-", rejectedCredentials.Add(1)), now)
 }
 
 func TestAuthRateLimiter(t *testing.T) {
@@ -484,6 +487,29 @@ func TestAuthRateLimiter(t *testing.T) {
 	if !lim.isBlocked("[2001:db8:abcd:1234::9999]:50000", now.Add(30*time.Second)) {
 		t.Fatal("expected rotated IPv6 in same /64 to be blocked")
 	}
+
+	t.Run("repeating one credential counts once", func(t *testing.T) {
+		guard := newAuthLimiter()
+		addr := "198.51.100.43:12345"
+		key, _ := parseAuthKey(addr)
+		// fill stops one different credential short of a block.
+		fill := func(name string, at time.Time) {
+			t.Helper()
+			for i := 1; i < authMaxFailures; i++ {
+				for range authMaxFailures {
+					if guard.recordFailureKey(key, fmt.Sprint(name, i), at) {
+						t.Fatalf("blocked by %d different credentials", i)
+					}
+				}
+			}
+		}
+		fill("first", now)
+		later := now.Add(authFailWindow + time.Second)
+		fill("second", later) // a new window counts from zero
+		if !guard.recordFailure(addr, later) || !guard.isBlocked(addr, later) {
+			t.Fatalf("not blocked by %d different credentials", authMaxFailures)
+		}
+	})
 
 	t.Run("single-attempt IP flood cannot evict active bans", func(t *testing.T) {
 		guard := newAuthLimiter()
@@ -538,6 +564,45 @@ func TestAuthRateLimiter(t *testing.T) {
 			t.Fatalf("expected global sweep from another shard to clear stale entry and restore fast path, active=%d",
 				guard.active.Load())
 		}
+	})
+}
+
+// One device that still has an old password must not lock out the others behind its IP.
+func TestOutdatedPasswordDoesNotLockOutOthers(t *testing.T) {
+	target := "127.0.0.1:" + startEchoUpstream(t)
+	forEachProtocol(t, func(t *testing.T, proto string) {
+		_, srv := startTestProxy(t, true)
+		tr := &http.Transport{
+			TLSClientConfig:   &tls.Config{InsecureSkipVerify: true},
+			ForceAttemptHTTP2: proto == "HTTP/2",
+		}
+		defer tr.CloseIdleConnections()
+		connect := func(pass string, want int) {
+			t.Helper()
+			req, _ := http.NewRequest(http.MethodConnect, srv.URL, http.NoBody)
+			req.Host = target
+			req.Header.Set("Proxy-Authorization", basicAuthHeader("alice", pass))
+			resp, err := tr.RoundTrip(req)
+			if err != nil {
+				t.Fatalf("CONNECT with password %q: %v", pass, err)
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != want {
+				t.Fatalf("CONNECT with password %q: status %d, want %d", pass, resp.StatusCode, want)
+			}
+		}
+
+		for range 3 * authMaxFailures {
+			connect("outdated", http.StatusProxyAuthRequired)
+		}
+		expectEcho(t, openTestTunnel(t, srv, proto, target), "ping")
+
+		// Guessing still blocks the IP, even for the right password.
+		for i := range authMaxFailures {
+			connect(fmt.Sprint("guess-", i), http.StatusProxyAuthRequired)
+		}
+		connect("s3cr#tPass", http.StatusTooManyRequests)
 	})
 }
 
@@ -946,7 +1011,7 @@ func TestMissingAuthHeaderDoesNotTriggerRateLimit(t *testing.T) {
 	for i := 0; i < authMaxFailures; i++ {
 		badReq, _ := http.NewRequest(http.MethodGet, proxySrv.URL+"/", nil)
 		badReq.Host = u.Host
-		badReq.Header.Set("Proxy-Authorization", basicAuthHeader("alice", "wrong-pass"))
+		badReq.Header.Set("Proxy-Authorization", basicAuthHeader("alice", fmt.Sprint("guess-", i)))
 		badResp, err := client.Do(badReq)
 		if err != nil {
 			t.Fatalf("bad auth attempt %d: %v", i, err)
@@ -2098,7 +2163,7 @@ func TestAntiProbingAndBrowserPreflightCompatibility(t *testing.T) {
 		for i := 0; i < authMaxFailures; i++ {
 			req, _ := http.NewRequest(http.MethodConnect, rlSrv.URL, http.NoBody)
 			req.Host = "127.0.0.1:443"
-			req.Header.Set("Proxy-Authorization", basicAuthHeader("alice", "wrong-pass"))
+			req.Header.Set("Proxy-Authorization", basicAuthHeader("alice", fmt.Sprint("guess-", i)))
 			resp, err := rlClient.Do(req)
 			if err != nil {
 				t.Fatalf("attempt %d: %v", i, err)
@@ -3069,7 +3134,32 @@ type testTunnel struct {
 	closeWrite func() error
 }
 
+// startTunnelUpstream runs handler on every connection of a tunnel opened with proto.
+func startTunnelUpstream(t *testing.T, proto string, handler func(c *net.TCPConn, r io.Reader)) (target string) {
+	t.Helper()
+	return startTCPListener(t, func(c net.Conn) {
+		br := bufio.NewReader(c)
+		if proto == "upgrade" {
+			if _, err := http.ReadRequest(br); err != nil {
+				return
+			}
+			_, _ = io.WriteString(c, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+		}
+		handler(c.(*net.TCPConn), br)
+	}).Addr().String()
+}
+
+func expectTunnelsReleased(t *testing.T, ps *proxyServer, within time.Duration) {
+	t.Helper()
+	for deadline := time.Now().Add(within); len(ps.tunnelSem) > 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("tunnel slot was not released")
+		}
+	}
+}
+
 // openTestTunnel opens a tunnel over a new "HTTP/1.1" or "HTTP/2" proxy connection.
+// "upgrade" is an HTTP/1.1 request that the target answers with 101.
 func openTestTunnel(t *testing.T, srv *httptest.Server, proto, target string) *testTunnel {
 	t.Helper()
 	addr := srv.Listener.Addr().String()
@@ -3099,16 +3189,21 @@ func openTestTunnel(t *testing.T, srv *httptest.Server, proto, target string) *t
 		t.Fatalf("dial proxy: %v", err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	if _, err := fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: %s\r\n\r\n", target, target, auth); err != nil {
-		t.Fatalf("write CONNECT: %v", err)
+	method, uri, extra, want := http.MethodConnect, target, "", http.StatusOK
+	if proto == "upgrade" {
+		method, uri, want = http.MethodGet, "http://"+target+"/", http.StatusSwitchingProtocols
+		extra = "Connection: Upgrade\r\nUpgrade: websocket\r\n"
+	}
+	if _, err := fmt.Fprintf(conn, "%s %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: %s\r\n%s\r\n", method, uri, target, auth, extra); err != nil {
+		t.Fatalf("write %s: %v", method, err)
 	}
 	br := bufio.NewReader(conn)
-	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	resp, err := http.ReadResponse(br, &http.Request{Method: method})
 	if err != nil {
-		t.Fatalf("%s CONNECT %s: %v", proto, target, err)
+		t.Fatalf("%s %s %s: %v", proto, method, target, err)
 	}
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("%s CONNECT %s: status %d", proto, target, resp.StatusCode)
+	if resp.StatusCode != want {
+		t.Fatalf("%s %s %s: status %d", proto, method, target, resp.StatusCode)
 	}
 	return &testTunnel{Reader: br, Writer: conn, closeWrite: conn.CloseWrite}
 }
@@ -3489,47 +3584,51 @@ func TestTunnelTransfersIntactInBothDirections(t *testing.T) {
 // see TestConnectHTTP2DownlinkEOFReturnsImmediately.
 func TestHTTP1UploadContinuesAfterUpstreamHalfClose(t *testing.T) {
 	const drain = 300 * time.Millisecond
-	open := func(t *testing.T) (*testTunnel, <-chan string) {
-		received := make(chan string, 1)
-		ln := startTCPListener(t, func(c net.Conn) {
-			_, _ = io.WriteString(c, "bye")
-			_ = c.(*net.TCPConn).CloseWrite()
-			b, _ := io.ReadAll(c)
-			received <- string(b)
-		})
-		ps, srv := startTestProxy(t, true)
-		ps.drainTimeout = drain
-		tun := openTestTunnel(t, srv, "HTTP/1.1", ln.Addr().String())
-		if b, err := io.ReadAll(tun); err != nil || string(b) != "bye" {
-			t.Fatalf("download: got (%q, %v)", b, err)
-		}
-		return tun, received
-	}
-
-	t.Run("steady upload outlives the timeout", func(t *testing.T) {
-		t.Parallel()
-		tun, received := open(t)
-		for range 10 {
-			time.Sleep(drain / 3)
-			if _, err := io.WriteString(tun, "0123456789"); err != nil {
-				t.Fatalf("upload cut off: %v", err)
+	for _, proto := range []string{"HTTP/1.1", "upgrade"} {
+		open := func(t *testing.T) (*proxyServer, *testTunnel, <-chan string) {
+			received := make(chan string, 1)
+			target := startTunnelUpstream(t, proto, func(c *net.TCPConn, r io.Reader) {
+				_, _ = io.WriteString(c, "bye")
+				_ = c.CloseWrite()
+				b, _ := io.ReadAll(r)
+				received <- string(b)
+			})
+			ps, srv := startTestProxy(t, true)
+			ps.drainTimeout = drain
+			tun := openTestTunnel(t, srv, proto, target)
+			if b, err := io.ReadAll(tun); err != nil || string(b) != "bye" {
+				t.Fatalf("download: got (%q, %v)", b, err)
 			}
+			return ps, tun, received
 		}
-		_ = tun.closeWrite()
-		if got, want := <-received, strings.Repeat("0123456789", 10); got != want {
-			t.Fatalf("upstream received %d bytes, want %d", len(got), len(want))
-		}
-	})
 
-	t.Run("silent client is cut off", func(t *testing.T) {
-		t.Parallel()
-		_, received := open(t)
-		select {
-		case <-received:
-		case <-time.After(10 * drain):
-			t.Fatal("upstream connection was not closed")
-		}
-	})
+		t.Run(proto+"/steady upload outlives the timeout", func(t *testing.T) {
+			t.Parallel()
+			ps, tun, received := open(t)
+			for range 10 {
+				time.Sleep(drain / 3)
+				if _, err := io.WriteString(tun, "0123456789"); err != nil {
+					t.Fatalf("upload cut off: %v", err)
+				}
+			}
+			_ = tun.closeWrite()
+			if got, want := <-received, strings.Repeat("0123456789", 10); got != want {
+				t.Fatalf("upstream received %d bytes, want %d", len(got), len(want))
+			}
+			expectTunnelsReleased(t, ps, 10*drain)
+		})
+
+		t.Run(proto+"/silent client is cut off", func(t *testing.T) {
+			t.Parallel()
+			ps, _, received := open(t)
+			select {
+			case <-received:
+			case <-time.After(10 * drain):
+				t.Fatal("upstream connection was not closed")
+			}
+			expectTunnelsReleased(t, ps, 10*drain)
+		})
+	}
 
 	t.Run("time spent writing to a slow upstream does not count", func(t *testing.T) {
 		t.Parallel()
@@ -3547,99 +3646,76 @@ func TestHTTP1UploadContinuesAfterUpstreamHalfClose(t *testing.T) {
 	})
 }
 
-func TestHTTP1HalfClosedTunnelIsReclaimed(t *testing.T) {
+// A client that has finished sending may be gone, and the upstream may not care.
+func TestHalfClosedTunnelIsReclaimed(t *testing.T) {
 	const halfClose = 400 * time.Millisecond
 
-	// open connects to an upstream that runs after once the client has stopped sending.
-	open := func(t *testing.T, kind string, idle time.Duration, after func(net.Conn)) (*proxyServer, *tls.Conn, *bufio.Reader) {
-		t.Helper()
-		ln := startTCPListener(t, func(c net.Conn) {
-			br := bufio.NewReader(c)
-			if kind == "upgrade" {
-				if _, err := http.ReadRequest(br); err != nil {
-					return
-				}
-				_, _ = io.WriteString(c, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
-			}
-			_, _ = io.Copy(io.Discard, br)
+	// open runs after on the upstream once the client has finished sending.
+	open := func(t *testing.T, proto string, idle time.Duration, after func(net.Conn)) (*proxyServer, *testTunnel) {
+		target := startTunnelUpstream(t, proto, func(c *net.TCPConn, r io.Reader) {
+			_, _ = io.Copy(io.Discard, r)
 			after(c)
 		})
 		ps, srv := startTestProxy(t, true, withConfig(func(c *config) { c.TunnelIdleTimeout = idle }))
 		ps.halfCloseIdle = halfClose
-
-		conn, err := tls.Dial("tcp", srv.Listener.Addr().String(), &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"http/1.1"}})
-		if err != nil {
-			t.Fatalf("dial proxy: %v", err)
-		}
-		t.Cleanup(func() { _ = conn.Close() })
-		method, target, extra, want := http.MethodConnect, ln.Addr().String(), "", http.StatusOK
-		if kind == "upgrade" {
-			method, target, want = http.MethodGet, "http://"+target+"/ws", http.StatusSwitchingProtocols
-			extra = "Connection: Upgrade\r\nUpgrade: websocket\r\n"
-		}
-		_, _ = fmt.Fprintf(conn, "%s %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: %s\r\n%s\r\n",
-			method, target, ln.Addr(), basicAuthHeader("alice", "s3cr#tPass"), extra)
-		br := bufio.NewReader(conn)
-		resp, err := http.ReadResponse(br, &http.Request{Method: method})
-		if err != nil || resp.StatusCode != want {
-			t.Fatalf("open %s: resp=%v err=%v", kind, resp, err)
-		}
-		return ps, conn, br
+		tun := openTestTunnel(t, srv, proto, target)
+		_ = tun.closeWrite()
+		return ps, tun
 	}
 
-	for _, kind := range []string{"CONNECT", "upgrade"} {
+	for _, proto := range []string{"HTTP/1.1", "HTTP/2", "upgrade"} {
 		for _, idle := range []time.Duration{time.Hour, 0} {
-			t.Run(fmt.Sprintf("%s/client gone/idle=%v", kind, idle), func(t *testing.T) {
+			t.Run(fmt.Sprintf("%s/silent upstream/idle=%v", proto, idle), func(t *testing.T) {
 				t.Parallel()
 				hold := make(chan struct{})
 				t.Cleanup(func() { close(hold) })
-				ps, conn, _ := open(t, kind, idle, func(net.Conn) { <-hold })
-				_ = conn.Close()
-				for deadline := time.Now().Add(10 * halfClose); len(ps.tunnelSem) > 0; time.Sleep(5 * time.Millisecond) {
-					if time.Now().After(deadline) {
-						t.Fatal("tunnel slot was not released")
-					}
-				}
+				ps, _ := open(t, proto, idle, func(net.Conn) { <-hold })
+				expectTunnelsReleased(t, ps, 10*halfClose)
 			})
 		}
 
-		t.Run(kind+"/active download outlives the timeout", func(t *testing.T) {
+		t.Run(proto+"/active download outlives the timeout", func(t *testing.T) {
 			t.Parallel()
-			_, conn, br := open(t, kind, time.Hour, func(c net.Conn) {
+			ps, tun := open(t, proto, time.Hour, func(c net.Conn) {
 				for range 10 {
 					time.Sleep(halfClose / 4)
 					_, _ = io.WriteString(c, "0123456789")
 				}
 			})
-			_ = conn.CloseWrite()
-			got, err := io.ReadAll(br)
+			got, err := io.ReadAll(tun)
 			if want := strings.Repeat("0123456789", 10); err != nil || string(got) != want {
 				t.Fatalf("download cut off: got %d bytes, err %v", len(got), err)
 			}
+			expectTunnelsReleased(t, ps, 10*halfClose)
 		})
 	}
 }
 
-func TestDNSCacheKeepsTrailingDotNamesApart(t *testing.T) {
+func TestDNSCacheKeepsSimilarNamesApart(t *testing.T) {
 	want := netip.MustParseAddr("93.184.216.34")
-	c := newDNSCache(func(_ context.Context, host string) ([]netip.Addr, error) {
-		if strings.EqualFold(host, "db") {
-			return []netip.Addr{want}, nil
+	for name, similar := range map[string][]string{
+		"db":        {"db.", "db.."},
+		"kiwi.test": {"k\u0130wi.test", "\u212Aiwi.test"}, // strings.ToLower makes these "kiwi.test"
+	} {
+		c := newDNSCache(func(_ context.Context, host string) ([]netip.Addr, error) {
+			if host == name || host == strings.ToUpper(name) {
+				return []netip.Addr{want}, nil
+			}
+			return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+		})
+		for _, bad := range similar {
+			if _, _, err := c.lookup(context.Background(), bad, time.Second); !isDNSNotFound(err) {
+				t.Fatalf("lookup %+q: got %v, want not found", bad, err)
+			}
 		}
-		return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
-	})
-	for _, bad := range []string{"db.", "db.."} {
-		if _, _, err := c.lookup(context.Background(), bad, time.Second); !isDNSNotFound(err) {
-			t.Fatalf("lookup %q: got %v, want not found", bad, err)
-		}
-	}
-	for i, host := range []string{"db", "DB"} {
-		addrs, cached, err := c.lookup(context.Background(), host, time.Second)
-		if err != nil || !slices.Equal(addrs, []netip.Addr{want}) {
-			t.Fatalf("lookup %q after failed lookups of similar names: got (%v, %v)", host, addrs, err)
-		}
-		if cached != (i > 0) {
-			t.Fatalf("lookup %q: cached = %v", host, cached)
+		for i, host := range []string{name, strings.ToUpper(name)} {
+			addrs, cached, err := c.lookup(context.Background(), host, time.Second)
+			if err != nil || !slices.Equal(addrs, []netip.Addr{want}) {
+				t.Fatalf("lookup %q after failed lookups of similar names: got (%v, %v)", host, addrs, err)
+			}
+			if cached != (i > 0) {
+				t.Fatalf("lookup %q: cached = %v", host, cached)
+			}
 		}
 	}
 }
