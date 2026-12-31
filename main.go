@@ -1619,6 +1619,13 @@ func (p *proxyServer) handleHTTP(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithCancel(clientCtx)
 	rc := http.NewResponseController(w)
+	if r.ProtoMajor == 1 {
+		// The upstream may answer before the upload is complete. By default the server would
+		// then close the request body, and ReverseProxy would wait for the rest of the upload
+		// before it ends the answer.
+		_ = rc.EnableFullDuplex()
+		r.Body = io.NopCloser(r.Body)
+	}
 	var uw *upgradeCaptureWriter
 	if isUpgrade {
 		uw = &upgradeCaptureWriter{ResponseWriter: w, drainTimeout: p.drainTimeout}

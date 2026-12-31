@@ -3101,6 +3101,121 @@ func TestUpgradeAbortedBeforeHandoverIsRejected(t *testing.T) {
 	})
 }
 
+// lateEOFBody holds back the end of a request body until release is closed.
+type lateEOFBody struct {
+	io.ReadCloser
+	left    int64
+	release <-chan struct{}
+	seen    chan<- struct{}
+}
+
+func (b *lateEOFBody) Read(p []byte) (int, error) {
+	if b.left == 0 {
+		b.left--
+		<-b.release
+		defer close(b.seen)
+	}
+	n, err := b.ReadCloser.Read(p)
+	b.left -= int64(n)
+	return n, err
+}
+
+// The upstream may answer an upload before the proxy is done with the request body.
+func TestHTTP1AnswerDuringUpload(t *testing.T) {
+	const half = 64 << 10 // more than the transport buffers, so it is sent on without delay
+
+	// post starts an upload of 2*half bytes and sends the first half.
+	post := func(t *testing.T, srv *httptest.Server, upstream http.HandlerFunc) (*tls.Conn, *bufio.Reader) {
+		up := httptest.NewServer(upstream)
+		t.Cleanup(up.Close)
+		conn, err := tls.Dial("tcp", srv.Listener.Addr().String(), &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"http/1.1"}})
+		if err != nil {
+			t.Fatalf("dial proxy: %v", err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		_, _ = fmt.Fprintf(conn, "POST %s/ HTTP/1.1\r\nHost: upstream\r\nContent-Length: %d\r\nProxy-Authorization: %s\r\n\r\n%s",
+			up.URL, 2*half, basicAuthHeader("alice", "s3cr#tPass"), strings.Repeat("1", half))
+		return conn, bufio.NewReader(conn)
+	}
+	// expect reads one half of the answer.
+	expect := func(t *testing.T, r io.Reader, digit string) {
+		t.Helper()
+		got := make([]byte, half)
+		if n, err := io.ReadFull(r, got); err != nil || string(got) != strings.Repeat(digit, half) {
+			t.Fatalf("answer broke off after %d of %d bytes: %v", n, half, err)
+		}
+	}
+
+	t.Run("answer starts before the upload is complete", func(t *testing.T) {
+		t.Parallel()
+		_, srv := startTestProxy(t, true)
+		conn, br := post(t, srv, func(w http.ResponseWriter, r *http.Request) {
+			_ = http.NewResponseController(w).EnableFullDuplex()
+			_, _ = io.CopyN(w, r.Body, half)
+			w.(http.Flusher).Flush()
+			_, _ = io.Copy(w, r.Body)
+		})
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatalf("no answer while the upload is open: %v", err)
+		}
+		expect(t, resp.Body, "1")
+		_, _ = io.WriteString(conn, strings.Repeat("2", half))
+		expect(t, resp.Body, "2")
+	})
+
+	// curl does this when an upload is refused.
+	t.Run("client stops uploading once it is answered", func(t *testing.T) {
+		t.Parallel()
+		_, srv := startTestProxy(t, true)
+		_, br := post(t, srv, func(w http.ResponseWriter, r *http.Request) {
+			_ = http.NewResponseController(w).EnableFullDuplex()
+			_, _ = io.CopyN(w, r.Body, half)
+		})
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatalf("no answer while the upload is open: %v", err)
+		}
+		expect(t, resp.Body, "1")
+		if n, err := io.Copy(io.Discard, resp.Body); n != 0 || err != nil {
+			t.Fatalf("answer does not end: %d more bytes, %v", n, err)
+		}
+	})
+
+	t.Run("proxy notices the end of the upload late", func(t *testing.T) {
+		t.Parallel()
+		ps, srv := startTestProxy(t, true)
+		released, seen := make(chan struct{}), make(chan struct{})
+		release := sync.OnceFunc(func() { close(released) })
+		transport := ps.httpProxy.Transport
+		ps.httpProxy.Transport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			r.Body = &lateEOFBody{ReadCloser: r.Body, left: r.ContentLength, release: released, seen: seen}
+			return transport.RoundTrip(r)
+		})
+		conn, br := post(t, srv, func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			_, _ = w.Write(b[:half])
+			w.(http.Flusher).Flush()
+			select {
+			case <-seen:
+			case <-r.Context().Done():
+			}
+			time.Sleep(50 * time.Millisecond) // time for a wrongly dropped connection to close
+			_, _ = w.Write(b[half:])
+		})
+		t.Cleanup(release)
+		_, _ = io.WriteString(conn, strings.Repeat("2", half))
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatalf("read answer: %v", err)
+		}
+		expect(t, resp.Body, "1")
+		release()
+		expect(t, resp.Body, "2")
+	})
+}
+
 func TestDNSCacheRefreshDoesNotEvictWhenFull(t *testing.T) {
 	c := newDNSCache(func(context.Context, string) ([]netip.Addr, error) {
 		return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
