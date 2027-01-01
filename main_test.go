@@ -900,6 +900,9 @@ func TestTransportAndDialerDefaults(t *testing.T) {
 	if ps.transport.ForceAttemptHTTP2 || ps.transport.TLSClientConfig != nil || ps.transport.HTTP2 != nil {
 		t.Fatal("expected plain-HTTP upstream transport to omit unused TLS and HTTP/2 client config")
 	}
+	if ps.transport.ResponseHeaderTimeout != 0 || ps.transport.MaxConnsPerHost != 0 {
+		t.Fatal("expected slow answers and connection counts to be limited by the idle timeout and tunnel limit only")
+	}
 	srvH2 := newHTTP2Config()
 	if srvH2.MaxReceiveBufferPerConnection != h2ConnRecvWindow || srvH2.MaxReceiveBufferPerStream != h2StreamRecvWindow {
 		t.Fatalf("unexpected server HTTP2 windows: conn=%d stream=%d",
@@ -3213,6 +3216,69 @@ func TestHTTP1AnswerDuringUpload(t *testing.T) {
 		expect(t, resp.Body, "1")
 		release()
 		expect(t, resp.Body, "2")
+	})
+}
+
+func TestRejectedRequestBodyTimeout(t *testing.T) {
+	const timeout = 300 * time.Millisecond
+	dial := func(t *testing.T, srv *httptest.Server) (*tls.Conn, *bufio.Reader) {
+		conn, err := tls.Dial("tcp", srv.Listener.Addr().String(), &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"http/1.1"}})
+		if err != nil {
+			t.Fatalf("dial proxy: %v", err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		return conn, bufio.NewReader(conn)
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(w, r.Body)
+	}))
+	t.Cleanup(upstream.Close)
+
+	for name, request := range map[string]string{
+		"direct visit":   "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\na",
+		"no credentials": "POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nContent-Length: 1000\r\n\r\na",
+		"chunked":        "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ps, srv := startTestProxy(t, false)
+			ps.rejectTimeout = timeout
+			conn, br := dial(t, srv)
+			_, _ = io.WriteString(conn, request)
+			if _, err := io.Copy(io.Discard, br); err != nil {
+				t.Fatalf("connection of a stalled client was not closed: %v", err)
+			}
+		})
+	}
+
+	t.Run("accepted upload may pause, also after a rejection", func(t *testing.T) {
+		t.Parallel()
+		ps, srv := startTestProxy(t, true)
+		ps.rejectTimeout = timeout
+		conn, br := dial(t, srv)
+		post := func(auth string) {
+			_, _ = fmt.Fprintf(conn, "POST %s/ HTTP/1.1\r\nHost: upstream\r\nContent-Length: 2\r\n%s\r\na", upstream.URL, auth)
+		}
+		expect := func(status int, body string) {
+			t.Helper()
+			resp, err := http.ReadResponse(br, nil)
+			if err != nil {
+				t.Fatalf("read answer: %v", err)
+			}
+			got, err := io.ReadAll(resp.Body)
+			if err != nil || resp.StatusCode != status || (body != "" && string(got) != body) {
+				t.Fatalf("got status %d, body %q, error %v; want %d %q", resp.StatusCode, got, err, status, body)
+			}
+		}
+		post("")
+		_, _ = io.WriteString(conn, "b")
+		expect(http.StatusProxyAuthRequired, "")
+		time.Sleep(2 * timeout)
+		post("Proxy-Authorization: " + basicAuthHeader("alice", "s3cr#tPass") + "\r\n")
+		time.Sleep(2 * timeout)
+		_, _ = io.WriteString(conn, "b")
+		expect(http.StatusOK, "ab")
 	})
 }
 

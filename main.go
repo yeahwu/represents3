@@ -44,6 +44,7 @@ const (
 	halfCloseDrainTimeout = 10 * time.Second
 	halfCloseIdleTimeout  = 2 * time.Minute // silence allowed once the client has finished sending
 	tunnelForceCloseGrace = 3 * time.Second
+	rejectedBodyTimeout   = 5 * time.Second
 	happyEyeballsDelay    = 250 * time.Millisecond
 	h2HandlerBufSize      = 4 << 10 // at least handlerChunkWriteSize of net/http's HTTP/2 server, see h2FlushWriter
 
@@ -182,6 +183,7 @@ type proxyServer struct {
 	idleTimeout     time.Duration
 	drainTimeout    time.Duration
 	halfCloseIdle   time.Duration
+	rejectTimeout   time.Duration
 	tunnelSem       chan struct{}
 	tunnelWG        sync.WaitGroup
 	closingMu       sync.Mutex
@@ -951,6 +953,7 @@ func newProxyServer(cfg config, httpErrLog *log.Logger) *proxyServer {
 		idleTimeout:     cfg.TunnelIdleTimeout,
 		drainTimeout:    halfCloseDrainTimeout,
 		halfCloseIdle:   halfCloseIdleTimeout,
+		rejectTimeout:   rejectedBodyTimeout,
 		tunnelSem:       make(chan struct{}, cfg.MaxConcurrentTunnels),
 		forceCtx:        forceCtx,
 		forceCancel:     forceCancel,
@@ -963,9 +966,7 @@ func newProxyServer(cfg config, httpErrLog *log.Logger) *proxyServer {
 		DisableCompression:    true, // relay Accept-Encoding and the encoded body untouched
 		MaxIdleConns:          512,
 		MaxIdleConnsPerHost:   64,
-		MaxConnsPerHost:       256,
 		IdleConnTimeout:       120 * time.Second,
-		ResponseHeaderTimeout: 45 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 		ReadBufferSize:        transportBufSize,
 		WriteBufferSize:       transportBufSize,
@@ -1232,6 +1233,13 @@ func (p *proxyServer) dialAddrs(ctx context.Context, network, port string, addrs
 // Anything that is not a proxy request gets a plain 404, so that the server looks like an
 // ordinary website to probes.
 func (p *proxyServer) handle(w http.ResponseWriter, r *http.Request) {
+	// After a rejection the HTTP/1.1 server still waits for the request body. Without a
+	// deadline, a client that never sends it could hold the connection forever.
+	rc := http.NewResponseController(w)
+	limitBody := r.ProtoMajor == 1 && r.ContentLength != 0
+	if limitBody {
+		_ = rc.SetReadDeadline(time.Now().Add(p.rejectTimeout))
+	}
 	rawAuth := strings.TrimSpace(r.Header.Get("Proxy-Authorization"))
 	if !p.isProxyRequest(r, rawAuth != "") {
 		http.NotFound(w, r)
@@ -1243,6 +1251,9 @@ func (p *proxyServer) handle(w http.ResponseWriter, r *http.Request) {
 	if p.closing.Load() {
 		http.Error(w, "proxy is shutting down", http.StatusServiceUnavailable)
 		return
+	}
+	if limitBody {
+		_ = rc.SetReadDeadline(time.Time{})
 	}
 	if r.Method == http.MethodConnect {
 		p.handleConnect(w, r)
